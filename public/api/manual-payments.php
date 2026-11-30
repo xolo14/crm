@@ -7,9 +7,14 @@
  * POST multipart create    — amount, optional fields + proof file
  * POST ?action=approve&id= — approve (manager/admin/super_admin per rules)
  * POST ?action=reject&id=  — reject with optional review_notes
+ * GET  ?action=invoice&id= — invoice PDF for an approved payment (inline)
+ * POST ?action=send_invoice&id= {force?} — email (or re-email) one payment's invoice
+ * GET  ?action=invoice_status[&candidate_id=] — approved payments whose invoice is not emailed yet
+ * POST ?action=send_invoices {candidate_id?, limit?, exclude_ids?} — email a batch of those
  */
 require_once __DIR__ . '/helpers.php';
 require_once __DIR__ . '/lib/PaymentCandidates.php';
+require_once __DIR__ . '/lib/ManualPaymentInvoice.php';
 cors();
 
 $db = (new Database())->getConnection();
@@ -24,6 +29,7 @@ $orgId = resolveCreatorOrgId($db, $tokenData);
 
 manualPaymentsEnsureSchema($db);
 paymentCandidatesEnsureSchema($db);
+manualPaymentInvoiceEnsureSchema($db);
 
 if ($method === 'GET' && ($action === '' || $action === 'list')) {
     $status = strtolower(trim((string) ($_GET['status'] ?? 'approved')));
@@ -200,12 +206,15 @@ if ($method === 'POST' && ($action === '' || $action === 'create')) {
         ]);
 
         syncpediaAuditLog($db, $tokenData, 'created', 'payment', (string) $id, 'Recorded ₹' . number_format((float) $amount, 2) . ' ' . $paymentMethod . ' payment for ' . $customerName . ($needsApproval ? ' (pending approval)' : ' (approved)'));
+        // Auto-approved (admin / org): email the student their invoice now.
+        $invoice = $needsApproval ? null : manualPaymentInvoiceSend($db, (string) $id);
         $row = manualPaymentsFetchById($db, $id);
         respond([
             'data' => $row,
+            'invoice' => $invoice,
             'message' => $needsApproval
                 ? 'Submitted for approval'
-                : 'Payment added to records',
+                : 'Payment added to records' . manualPaymentsInvoiceNote($invoice),
         ], 201);
     } finally {
         paymentCandidatesReleaseLock($db, $paymentDupLocks);
@@ -250,10 +259,119 @@ if ($method === 'POST' && in_array($action, ['approve', 'reject'], true)) {
         respond(['error' => 'Payment was already reviewed'], 409);
     }
     syncpediaAuditLog($db, $tokenData, $newStatus, 'payment', (string) $id, ($newStatus === 'approved' ? 'Approved' : 'Rejected') . ' ₹' . number_format((float) ($row['amount'] ?? 0), 2) . ' payment for ' . (string) ($row['customer_name'] ?? '') . ($notes !== '' ? ' — ' . $notes : ''));
+    // Approved: email the student the invoice (with paid so far + remaining balance).
+    // A failed email never undoes the approval; it can be re-sent from the candidate page.
+    $invoice = $newStatus === 'approved' ? manualPaymentInvoiceSend($db, $id) : null;
     respond([
         'data' => manualPaymentsFetchById($db, $id),
-        'message' => $newStatus === 'approved' ? 'Payment approved' : 'Payment rejected',
+        'invoice' => $invoice,
+        'message' => $newStatus === 'approved'
+            ? 'Payment approved' . manualPaymentsInvoiceNote($invoice)
+            : 'Payment rejected',
     ]);
+}
+
+if ($method === 'GET' && $action === 'invoice') {
+    $id = trim((string) ($_GET['id'] ?? ''));
+    $row = $id !== '' ? manualPaymentsFetchVisible($db, $tokenData, $id) : null;
+    if (!$row) {
+        respond(['error' => 'Not found'], 404);
+    }
+    if ((string) ($row['status'] ?? '') !== 'approved') {
+        respond(['error' => 'Only approved payments have an invoice'], 400);
+    }
+    manualPaymentInvoiceStream($db, $row);
+}
+
+if ($method === 'POST' && $action === 'send_invoice') {
+    if (!manualPaymentsIsApproverRole($role)) {
+        respond(['error' => 'Forbidden'], 403);
+    }
+    $body = getInput();
+    $id = trim((string) ($_GET['id'] ?? ($body['id'] ?? '')));
+    $row = $id !== '' ? manualPaymentsFetchVisible($db, $tokenData, $id) : null;
+    if (!$row) {
+        respond(['error' => 'Not found'], 404);
+    }
+    $res = manualPaymentInvoiceSend($db, $id, !empty($body['force']));
+    if (empty($res['ok'])) {
+        respond(['error' => (string) ($res['error'] ?? 'Invoice email failed'), 'invoice' => $res], 400);
+    }
+    if (empty($res['skipped'])) {
+        syncpediaAuditLog($db, $tokenData, 'updated', 'payment', $id, 'Emailed invoice to ' . (string) ($res['email'] ?? ''));
+    }
+    respond([
+        'invoice' => $res,
+        'message' => empty($res['skipped'])
+            ? 'Invoice emailed to ' . (string) ($res['email'] ?? 'the student')
+            : 'Invoice was already emailed',
+    ]);
+}
+
+if ($action === 'invoice_status' || $action === 'send_invoices') {
+    if (!manualPaymentsIsApproverRole($role)) {
+        respond(['error' => 'Forbidden'], 403);
+    }
+    if ($role === 'super_admin' && trim((string) ($_GET['org_id'] ?? '')) === '') {
+        respond(['error' => 'Pick an organization first'], 400);
+    }
+    $body = $method === 'POST' ? getInput() : [];
+    $scope = manualPaymentsListScope($db, $tokenData);
+    $where = "mp.status = 'approved' AND mp.invoice_sent_at IS NULL" . $scope['sql'];
+    $params = $scope['params'];
+    $candidateFilter = trim((string) ($_GET['candidate_id'] ?? ($body['candidate_id'] ?? '')));
+    if ($candidateFilter !== '') {
+        $where .= ' AND mp.candidate_id = ?';
+        $params[] = $candidateFilter;
+    }
+
+    if ($method === 'GET' && $action === 'invoice_status') {
+        $st = $db->prepare("SELECT COUNT(*) AS n, COUNT(DISTINCT COALESCE(mp.candidate_id, LOWER(mp.customer_email))) AS students
+            FROM manual_payments mp WHERE {$where}");
+        $st->execute($params);
+        $r = $st->fetch(PDO::FETCH_ASSOC) ?: [];
+        respond(['data' => ['unsent' => (int) ($r['n'] ?? 0), 'students' => (int) ($r['students'] ?? 0)]]);
+    }
+
+    if ($method === 'POST' && $action === 'send_invoices') {
+        @set_time_limit(180);
+        $limit = max(1, min(10, (int) ($body['limit'] ?? 5)));
+        $exclude = [];
+        foreach ((is_array($body['exclude_ids'] ?? null) ? $body['exclude_ids'] : []) as $v) {
+            $v = trim((string) $v);
+            if ($v !== '') {
+                $exclude[] = $v;
+            }
+        }
+        $exclude = array_slice(array_values(array_unique($exclude)), 0, 500);
+        $notIn = static fn (int $n): string => $n > 0 ? ' AND mp.id NOT IN (' . implode(',', array_fill(0, $n, '?')) . ')' : '';
+
+        $st = $db->prepare("SELECT mp.id FROM manual_payments mp WHERE {$where}" . $notIn(count($exclude))
+            . " ORDER BY COALESCE(mp.paid_at, mp.created_at) ASC, mp.installment_number ASC LIMIT {$limit}");
+        $st->execute(array_merge($params, $exclude));
+        $ids = $st->fetchAll(PDO::FETCH_COLUMN) ?: [];
+        $sent = 0;
+        $failed = [];
+        foreach ($ids as $pid) {
+            $res = manualPaymentInvoiceSend($db, (string) $pid);
+            if (!empty($res['ok']) && empty($res['skipped'])) {
+                $sent++;
+            } elseif (empty($res['ok'])) {
+                $failed[] = ['id' => (string) $pid, 'error' => (string) ($res['error'] ?? 'Failed')];
+            }
+        }
+        if ($sent > 0) {
+            syncpediaAuditLog($db, $tokenData, 'updated', 'payment', null, 'Emailed ' . $sent . ' past payment invoice(s)');
+        }
+        $skip = array_merge($exclude, array_column($failed, 'id'));
+        $left = $db->prepare("SELECT COUNT(*) FROM manual_payments mp WHERE {$where}" . $notIn(count($skip)));
+        $left->execute(array_merge($params, $skip));
+        respond(['data' => [
+            'sent' => $sent,
+            'failed' => $failed,
+            'remaining' => (int) $left->fetchColumn(),
+        ]]);
+    }
 }
 
 if ($method === 'DELETE' && $action === 'delete') {
@@ -381,6 +499,33 @@ function manualPaymentsListScope(PDO $db, array $tokenData): array
     }
     // L1 and everyone else: own submissions only
     return ['sql' => ' AND mp.submitted_by = ?', 'params' => [$userId !== '' ? $userId : '__none__']];
+}
+
+/** " · invoice emailed to x" / " · invoice not emailed: y" for API messages. */
+function manualPaymentsInvoiceNote(?array $invoice): string
+{
+    if (!is_array($invoice)) {
+        return '';
+    }
+    if (!empty($invoice['ok']) && empty($invoice['skipped'])) {
+        return ' · invoice emailed to ' . (string) ($invoice['email'] ?? 'the student');
+    }
+    if (empty($invoice['ok'])) {
+        return ' · invoice not emailed: ' . (string) ($invoice['error'] ?? 'unknown error');
+    }
+    return '';
+}
+
+/** One payment row, only when it is inside the caller's Payment Records scope. */
+function manualPaymentsFetchVisible(PDO $db, array $tokenData, string $id): ?array
+{
+    $scope = manualPaymentsListScope($db, $tokenData);
+    $st = $db->prepare('SELECT mp.id FROM manual_payments mp WHERE mp.id = ?' . $scope['sql'] . ' LIMIT 1');
+    $st->execute(array_merge([$id], $scope['params']));
+    if (!$st->fetchColumn()) {
+        return null;
+    }
+    return manualPaymentsFetchById($db, $id);
 }
 
 function manualPaymentsFetchById(PDO $db, string $id): ?array

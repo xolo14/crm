@@ -1654,9 +1654,13 @@ function paymentCandidatesFetchInstallments(PDO $db, string $candidateId): array
 {
     $items = [];
 
+    // Invoice columns (lib/ManualPaymentInvoice.php) may not exist yet on an older database.
+    $invoiceCols = syncpediaColumnExists($db, 'manual_payments', 'invoice_sent_at')
+        ? 'mp.invoice_number, mp.invoice_sent_at, mp.invoice_sent_to, mp.invoice_error,'
+        : '';
     $st = $db->prepare(
         "SELECT mp.id, mp.amount, mp.paid_at, mp.payment_method, mp.status, mp.installment_number,
-                mp.proof_path, mp.created_at, 'manual' AS source
+                mp.proof_path, mp.created_at, {$invoiceCols} 'manual' AS source
          FROM manual_payments mp
          WHERE mp.candidate_id = ?
          ORDER BY COALESCE(mp.paid_at, mp.created_at) ASC, mp.installment_number ASC"

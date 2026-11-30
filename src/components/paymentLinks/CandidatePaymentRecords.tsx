@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeft, Loader2, Pencil, Plus, RefreshCw, User } from "lucide-react";
+import { ArrowLeft, FileText, Loader2, Mail, Pencil, Plus, RefreshCw, Send, User } from "lucide-react";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,7 +13,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
-import { canEditPaymentCandidatePitch, canExportPaymentExcel, canSubmitManualPayment } from "@/lib/orgAccess";
+import {
+  canApproveManualPayments,
+  canEditPaymentCandidatePitch,
+  canExportPaymentExcel,
+  canSubmitManualPayment,
+} from "@/lib/orgAccess";
+import { confirmAction } from "@/components/ConfirmDialogHost";
 import { downloadExcelSheet, excelFileStamp } from "@/lib/downloadExcel";
 import ExportExcelButton from "@/components/paymentLinks/ExportExcelButton";
 import ManualPaymentDialog from "@/components/paymentLinks/ManualPaymentDialog";
@@ -57,7 +63,27 @@ export type PaymentCandidateInstallment = {
   installment_number?: number | null;
   source: "manual" | "payment_link" | string;
   description?: string | null;
+  /** Manual payments: invoice emailed to the student on approval. */
+  invoice_number?: string | null;
+  invoice_sent_at?: string | null;
+  invoice_sent_to?: string | null;
+  invoice_error?: string | null;
 };
+
+type InvoiceBatchResult = { sent?: number; failed?: Array<{ id: string; error: string }>; remaining?: number };
+
+/** Approved manual payments whose invoice has not been emailed yet. */
+function unsentInvoiceCount(installments: PaymentCandidateInstallment[] | undefined): number {
+  return (installments ?? []).filter(
+    (i) => i.source === "manual" && i.status === "approved" && !i.invoice_sent_at,
+  ).length;
+}
+
+function shortDate(s: string | null | undefined): string {
+  const d = s ? new Date(String(s).replace(" ", "T")) : null;
+  if (!d || Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+}
 
 export type PaymentCandidateKpi = {
   candidate_count: number;
@@ -150,6 +176,11 @@ export default function CandidatePaymentRecords({
   const { toast } = useToast();
   const canUpdate = canSubmitManualPayment(user?.role ?? null);
   const canExport = canExportPaymentExcel(user?.role ?? null);
+  const canSendInvoices = canApproveManualPayments(user?.role ?? null);
+  /** Payment id being emailed / opened, or "batch" while past invoices are going out. */
+  const [invoiceBusy, setInvoiceBusy] = useState<string | null>(null);
+  const [batchSent, setBatchSent] = useState(0);
+  const [unsentInvoices, setUnsentInvoices] = useState<{ unsent: number; students: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -227,6 +258,187 @@ export default function CandidatePaymentRecords({
   useEffect(() => {
     void loadList();
   }, [loadList]);
+
+  const loadInvoiceStatus = useCallback(async () => {
+    if (!canSendInvoices) return;
+    try {
+      const res = (await api.manualPayments.invoiceStatus(undefined, orgId)) as {
+        data?: { unsent?: number; students?: number };
+      };
+      setUnsentInvoices({
+        unsent: Number(res?.data?.unsent ?? 0),
+        students: Number(res?.data?.students ?? 0),
+      });
+    } catch {
+      setUnsentInvoices(null);
+    }
+  }, [canSendInvoices, orgId]);
+
+  useEffect(() => {
+    void loadInvoiceStatus();
+  }, [loadInvoiceStatus]);
+
+  /** Email not-yet-emailed invoices in small batches until none are left (or only failures). */
+  async function runInvoiceBatches(candidateId?: string) {
+    setInvoiceBusy("batch");
+    setBatchSent(0);
+    let sent = 0;
+    const failed: Array<{ id: string; error: string }> = [];
+    try {
+      for (let guard = 0; guard < 200; guard++) {
+        const res = (await api.manualPayments.sendInvoices({
+          candidate_id: candidateId,
+          limit: 5,
+          exclude_ids: failed.map((x) => x.id),
+          org_id: orgId,
+        })) as { data?: InvoiceBatchResult };
+        const d = res?.data ?? {};
+        sent += Number(d.sent ?? 0);
+        setBatchSent(sent);
+        failed.push(...(d.failed ?? []));
+        if (!(Number(d.remaining ?? 0) > 0)) break;
+        if (!Number(d.sent ?? 0) && !(d.failed ?? []).length) break;
+      }
+      toast({
+        variant: failed.length && !sent ? "destructive" : undefined,
+        title: sent ? `${sent} invoice${sent === 1 ? "" : "s"} emailed` : "No invoices emailed",
+        description: failed.length
+          ? `${failed.length} could not be sent: ${failed[0].error}`
+          : "Each student got their invoice with total paid and remaining balance.",
+      });
+    } catch (err) {
+      toast({
+        variant: "destructive",
+        title: sent ? `Stopped after ${sent} invoice${sent === 1 ? "" : "s"}` : "Could not email invoices",
+        description: err instanceof Error ? err.message : "Try again.",
+      });
+    } finally {
+      setInvoiceBusy(null);
+      if (selectedId) await loadDetail(selectedId);
+      void loadInvoiceStatus();
+    }
+  }
+
+  async function emailPastInvoices() {
+    const n = unsentInvoices?.unsent ?? 0;
+    const students = unsentInvoices?.students ?? 0;
+    if (!n) return;
+    const ok = await confirmAction({
+      title: `Email ${n} invoice${n === 1 ? "" : "s"} to ${students} student${students === 1 ? "" : "s"}?`,
+      description:
+        "Every approved manual payment that has not been emailed yet gets its own invoice PDF, showing that payment, the total paid so far and the remaining balance. Students with several payments get one email per payment. Emails cannot be recalled.",
+      confirmLabel: "Email invoices",
+    });
+    if (ok) await runInvoiceBatches();
+  }
+
+  async function emailCandidateInvoices() {
+    if (!detail) return;
+    const n = unsentInvoiceCount(detail.installments);
+    if (!n) return;
+    const ok = await confirmAction({
+      title: `Email ${n} invoice${n === 1 ? "" : "s"} to ${detail.customer_name}?`,
+      description: `Sent to ${detail.customer_email || "the student's email"}: one invoice per payment, with the total paid so far and the remaining balance.`,
+      confirmLabel: "Email invoices",
+    });
+    if (ok) await runInvoiceBatches(detail.id);
+  }
+
+  async function sendOneInvoice(inst: PaymentCandidateInstallment) {
+    const again = Boolean(inst.invoice_sent_at);
+    if (again) {
+      const ok = await confirmAction({
+        title: "Email this invoice again?",
+        description: `A fresh copy with the latest totals goes to ${inst.invoice_sent_to || detail?.customer_email || "the student"}.`,
+        confirmLabel: "Send again",
+      });
+      if (!ok) return;
+    }
+    setInvoiceBusy(inst.id);
+    try {
+      const res = (await api.manualPayments.sendInvoice(inst.id, again)) as { message?: string };
+      toast({ title: res?.message || "Invoice emailed" });
+    } catch (err) {
+      toast({
+        variant: "destructive",
+        title: "Invoice not emailed",
+        description: err instanceof Error ? err.message : "Try again.",
+      });
+    } finally {
+      setInvoiceBusy(null);
+      if (selectedId) await loadDetail(selectedId);
+      void loadInvoiceStatus();
+    }
+  }
+
+  async function viewInvoice(inst: PaymentCandidateInstallment) {
+    // Open the tab inside the click so pop-up blockers allow it, then point it at the PDF.
+    const tab = window.open("", "_blank");
+    setInvoiceBusy(inst.id);
+    try {
+      const blob = await api.manualPayments.invoicePdf(inst.id);
+      const url = URL.createObjectURL(blob);
+      if (tab) tab.location.href = url;
+      else window.open(url, "_blank");
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (err) {
+      tab?.close();
+      toast({
+        variant: "destructive",
+        title: "Could not open invoice",
+        description: err instanceof Error ? err.message : "Try again.",
+      });
+    } finally {
+      setInvoiceBusy(null);
+    }
+  }
+
+  function invoiceCell(inst: PaymentCandidateInstallment) {
+    if (inst.source !== "manual") {
+      return <span className="text-xs text-gray-400">Razorpay receipt</span>;
+    }
+    if (inst.status !== "approved") {
+      return <span className="text-xs text-gray-400">After approval</span>;
+    }
+    const busy = invoiceBusy === inst.id;
+    return (
+      <div className="flex items-center gap-2">
+        {inst.invoice_sent_at ? (
+          <span className="text-xs text-[#15803d]" title={inst.invoice_sent_to ? `Sent to ${inst.invoice_sent_to}` : undefined}>
+            Emailed {shortDate(inst.invoice_sent_at)}
+          </span>
+        ) : inst.invoice_error ? (
+          <span className="text-xs text-red-600" title={inst.invoice_error}>
+            Not sent
+          </span>
+        ) : (
+          <span className="text-xs text-gray-500">Not emailed</span>
+        )}
+        <button
+          type="button"
+          onClick={() => void viewInvoice(inst)}
+          disabled={busy || invoiceBusy === "batch"}
+          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50"
+          title="View invoice"
+          aria-label="View invoice"
+        >
+          {busy ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
+        </button>
+        {canSendInvoices ? (
+          <button
+            type="button"
+            onClick={() => void sendOneInvoice(inst)}
+            disabled={busy || invoiceBusy === "batch"}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50"
+            title={inst.invoice_sent_at ? "Email invoice again" : "Email invoice"}
+            aria-label={inst.invoice_sent_at ? "Email invoice again" : "Email invoice"}
+          >
+            <Send size={14} />
+          </button>
+        ) : null}
+      </div>
+    );
+  }
 
   useEffect(() => {
     setPage(1);
@@ -313,6 +525,7 @@ export default function CandidatePaymentRecords({
       await loadDetail(selectedId);
     }
     await loadList();
+    void loadInvoiceStatus();
     onRefreshParent?.();
   }
 
@@ -382,7 +595,22 @@ export default function CandidatePaymentRecords({
               {headerTitle}
             </h2>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canSendInvoices && detail && unsentInvoiceCount(detail.installments) > 0 ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void emailCandidateInvoices()}
+                disabled={invoiceBusy !== null}
+                className="gap-1.5"
+              >
+                {invoiceBusy === "batch" ? <Loader2 size={14} className="animate-spin" /> : <Mail size={14} />}
+                {invoiceBusy === "batch"
+                  ? `Emailing… ${batchSent} sent`
+                  : `Email invoices (${unsentInvoiceCount(detail.installments)})`}
+              </Button>
+            ) : null}
             {canEditPitchFor(detail) && detail ? (
               <Button
                 type="button"
@@ -461,7 +689,7 @@ export default function CandidatePaymentRecords({
                 {statusBadge(displayStatus(String(detail.status || ""), detail.total_paid))}
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-sm min-w-[560px]">
+                <table className="w-full text-sm min-w-[720px]">
                   <thead>
                     <tr className="bg-gray-50 text-left text-[11px] uppercase tracking-wider text-gray-500">
                       <th className="px-4 py-3 font-semibold">#</th>
@@ -470,12 +698,13 @@ export default function CandidatePaymentRecords({
                       <th className="px-4 py-3 font-semibold">Mode</th>
                       <th className="px-4 py-3 font-semibold text-right">Amount</th>
                       <th className="px-4 py-3 font-semibold">Status</th>
+                      <th className="px-4 py-3 font-semibold">Invoice</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {(detail.installments ?? []).length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-10 text-center text-gray-500">
+                        <td colSpan={7} className="px-4 py-10 text-center text-gray-500">
                           No payments recorded yet
                         </td>
                       </tr>
@@ -500,6 +729,7 @@ export default function CandidatePaymentRecords({
                           <td className="px-4 py-3 capitalize text-gray-600">
                             {inst.status || "paid"}
                           </td>
+                          <td className="px-4 py-2">{invoiceCell(inst)}</td>
                         </tr>
                       ))
                     )}
@@ -585,15 +815,32 @@ export default function CandidatePaymentRecords({
           ) : null}
           <h2 className="text-base font-semibold text-gray-900">{headerTitle}</h2>
         </div>
-        <button
-          type="button"
-          onClick={() => void handleRefresh()}
-          disabled={loading}
-          className="inline-flex items-center gap-2 text-sm text-gray-600 hover:text-gray-900 disabled:opacity-50"
-        >
-          <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          {canSendInvoices && (unsentInvoices?.unsent ?? 0) > 0 ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void emailPastInvoices()}
+              disabled={invoiceBusy !== null}
+              className="gap-1.5"
+            >
+              {invoiceBusy === "batch" ? <Loader2 size={14} className="animate-spin" /> : <Mail size={14} />}
+              {invoiceBusy === "batch"
+                ? `Emailing… ${batchSent} sent`
+                : `Email past invoices (${unsentInvoices?.unsent ?? 0})`}
+            </Button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            disabled={loading}
+            className="inline-flex items-center gap-2 text-sm text-gray-600 hover:text-gray-900 disabled:opacity-50"
+          >
+            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {kpi ? (

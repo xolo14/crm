@@ -153,7 +153,7 @@ export default function ManualPaymentApprovalsTab({
     // Money decisions are confirmed first; a rejection can carry a reason for the submitter.
     let reason = "";
     if (action === "approve") {
-      const ok = await confirmAction({ title: `Approve ${label}?`, description: "It will count as collected in Payment Records.", confirmLabel: "Approve" });
+      const ok = await confirmAction({ title: `Approve ${label}?`, description: "It will count as collected in Payment Records, and the student is emailed an invoice with the total paid and any remaining balance.", confirmLabel: "Approve" });
       if (!ok) return;
     } else {
       const r = await promptAction({ title: `Reject ${label}?`, inputLabel: "Reason (shown to the person who submitted it)", placeholder: "e.g. Proof does not match the amount", confirmLabel: "Reject", destructive: true });
@@ -163,8 +163,18 @@ export default function ManualPaymentApprovalsTab({
     setBusyId(id);
     try {
       if (action === "approve") {
-        await api.manualPayments.approve(id);
-        toast({ title: "Payment approved" });
+        const res = (await api.manualPayments.approve(id)) as {
+          invoice?: { ok?: boolean; skipped?: boolean; email?: string; error?: string } | null;
+        };
+        const inv = res?.invoice;
+        toast({
+          title: "Payment approved",
+          description: inv?.ok && !inv.skipped
+            ? `Invoice emailed to ${inv.email || "the student"}`
+            : inv && !inv.ok
+              ? `Invoice not emailed: ${inv.error || "unknown error"}. You can send it from the candidate's payment page.`
+              : undefined,
+        });
       } else {
         await api.manualPayments.reject(id, reason);
         toast({ title: "Payment rejected" });
