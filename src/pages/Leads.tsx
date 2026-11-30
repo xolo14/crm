@@ -54,6 +54,7 @@ import {
   isPeaklyySourceBucket,
   parseLeadTags,
   resolveFormAssigneesForSourceKey,
+  withFormAssigneesFirst,
   SOURCE_BUCKET_LABELS,
   type LeadSourceBucket,
 } from '@/lib/leadSources';
@@ -1191,8 +1192,7 @@ export default function Leads() {
 
   const getAssignRosterForLead = (lead: any | null | undefined) => {
     if (!lead) return teamMembers;
-    const formOnes = getFormAssigneesForKey(getFormSourceKey(lead));
-    return formOnes.length > 0 ? formOnes : teamMembers;
+    return withFormAssigneesFirst(getFormAssigneesForKey(getFormSourceKey(lead)), teamMembers);
   };
 
   /** Prefer form-assigned people when assigning from a form card / form lead. */
@@ -1202,8 +1202,7 @@ export default function Leads() {
       return getAssignRosterForLead(lead);
     }
     if (sourceDialogKey) {
-      const formOnes = getFormAssigneesForKey(sourceDialogKey);
-      if (formOnes.length > 0) return formOnes;
+      return withFormAssigneesFirst(getFormAssigneesForKey(sourceDialogKey), teamMembers);
     }
     return teamMembers;
   }, [assignLeadId, leads, sourceDialogKey, leadForms, formAssignmentsByFormId, teamMembers]);
@@ -1220,8 +1219,7 @@ export default function Leads() {
   }, [assignRosterMembers]);
 
   const sourceDialogAssignMembers = useMemo(() => {
-    const formOnes = getFormAssigneesForKey(sourceDialogKey);
-    return formOnes.length > 0 ? formOnes : teamMembers;
+    return withFormAssigneesFirst(getFormAssigneesForKey(sourceDialogKey), teamMembers);
   }, [sourceDialogKey, leadForms, formAssignmentsByFormId, teamMembers]);
 
   useEffect(() => { setCurrentPage(1); }, [search, statusFilter, sourceFilter, unassignedOnly]);

@@ -233,6 +233,16 @@ export function resolveFormAssigneesForSourceKey(
   return Array.from(byId.values()).sort((a, b) => a.full_name.localeCompare(b.full_name));
 }
 
+/**
+ * Assign roster for a form card / form lead: the form's own assignees first, then the rest
+ * of the team, so anyone on the team can still be picked.
+ */
+export function withFormAssigneesFirst<T extends { id: string }>(formOnes: FormAssigneeOption[], team: T[]): Array<FormAssigneeOption | T> {
+  if (formOnes.length === 0) return team;
+  const seen = new Set(formOnes.map((m) => m.id));
+  return [...formOnes, ...team.filter((m) => m && !seen.has(String(m.id)))];
+}
+
 export function formatFormSourceLabel(key: string, formLabels?: Record<string, string>): string {
   if (formLabels?.[key]) return formLabels[key];
   if (key.startsWith(FORM_SOURCE_PREFIX)) {

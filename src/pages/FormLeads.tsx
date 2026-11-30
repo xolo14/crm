@@ -31,6 +31,7 @@ import {
   getFormSourceKey,
   getLeadSourceBucket,
   resolveFormAssigneesForSourceKey,
+  withFormAssigneesFirst,
 } from '@/lib/leadSources';
 import { downloadLeadsDetailCsv } from '@/lib/leadsExportCsv';
 import { filterAndSortAssignRoster, ensureAssignRosterIncludesSelf } from '@/lib/assignRoster';
@@ -455,8 +456,7 @@ export default function FormLeads() {
 
   const getAssignRosterForLead = (lead: any | null | undefined) => {
     if (!lead) return teamMembers;
-    const formOnes = getFormAssigneesForKey(getFormSourceKey(lead));
-    return formOnes.length > 0 ? formOnes : teamMembers;
+    return withFormAssigneesFirst(getFormAssigneesForKey(getFormSourceKey(lead)), teamMembers);
   };
 
   const assignRosterMembers = useMemo(() => {
@@ -465,8 +465,7 @@ export default function FormLeads() {
       return getAssignRosterForLead(lead);
     }
     if (sourceDialogKey) {
-      const formOnes = getFormAssigneesForKey(sourceDialogKey);
-      if (formOnes.length > 0) return formOnes;
+      return withFormAssigneesFirst(getFormAssigneesForKey(sourceDialogKey), teamMembers);
     }
     return teamMembers;
   }, [assignLeadId, leads, sourceDialogKey, leadForms, formAssignmentsByFormId, teamMembers]);
@@ -483,8 +482,7 @@ export default function FormLeads() {
   }, [assignRosterMembers]);
 
   const sourceDialogAssignMembers = useMemo(() => {
-    const formOnes = getFormAssigneesForKey(sourceDialogKey);
-    return formOnes.length > 0 ? formOnes : teamMembers;
+    return withFormAssigneesFirst(getFormAssigneesForKey(sourceDialogKey), teamMembers);
   }, [sourceDialogKey, leadForms, formAssignmentsByFormId, teamMembers]);
 
   // KPI helpers keep using cardLeads below
