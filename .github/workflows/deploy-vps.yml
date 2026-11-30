@@ -1,0 +1,107 @@
+# Build the CRM and copy it to the VPS on every push to main (or by hand from the Actions tab).
+#
+# Same steps as the manual deploy: build → drop config.php / uploads / storage / vendor →
+# upload to /root/crm-deploy-new → php -l every PHP file → copy over /var/www/crm.
+# The server's api/config.php, uploads, storage and vendor are never touched.
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   VPS_HOST         213.210.37.247
+#   VPS_USER         root
+#   VPS_SSH_KEY      private key whose .pub is in the server's ~/.ssh/authorized_keys
+#   VPS_KNOWN_HOSTS  output of: ssh-keyscan -t ed25519 213.210.37.247
+name: Deploy to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One deploy at a time; a newer push waits for the running one instead of cutting it off mid-copy.
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      WEBROOT: /var/www/crm
+      STAGE: /root/crm-deploy-new
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: PHP copies match (php-backend/api == public/api)
+        run: diff -rq php-backend/api public/api
+
+      - name: Build
+        run: npm run build
+
+      - name: Pack (no config.php, uploads, storage, vendor, private)
+        run: |
+          rm -rf dist-vps-safe
+          rsync -a \
+            --exclude 'config.php' --exclude 'database.sql' --exclude 'DEPLOY.md' \
+            --exclude 'uploads/' --exclude 'storage/' --exclude 'vendor/' --exclude 'private/' \
+            dist/ dist-vps-safe/
+          test -f dist-vps-safe/index.html
+          test -z "$(find dist-vps-safe -name config.php)"
+          BUNDLE=$(grep -o 'assets/index-[A-Za-z0-9_-]*\.js' dist-vps-safe/index.html | head -1)
+          echo "BUNDLE=$BUNDLE" >> "$GITHUB_ENV"
+          echo "Built $BUNDLE ($(find dist-vps-safe -type f | wc -l) files)"
+
+      - name: SSH setup
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          test -n "$VPS_SSH_KEY" || { echo "::error::Secret VPS_SSH_KEY is not set"; exit 1; }
+          test -n "$VPS_KNOWN_HOSTS" || { echo "::error::Secret VPS_KNOWN_HOSTS is not set"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Upload to staging folder
+        env:
+          TARGET: ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}
+        run: |
+          tar -czf - -C dist-vps-safe . | ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes "$TARGET" \
+            "set -e; rm -rf '$STAGE'; mkdir -p '$STAGE'; tar -xzf - -C '$STAGE'"
+
+      - name: Check PHP and go live
+        env:
+          TARGET: ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes "$TARGET" bash -s -- "$STAGE" "$WEBROOT" "$BUNDLE" <<'REMOTE'
+          set -euo pipefail
+          STAGE="$1"; WEBROOT="$2"; BUNDLE="$3"
+          cd "$STAGE"
+          # Refuse to go live if any PHP file has a syntax error.
+          fail=0
+          while IFS= read -r -d '' f; do
+            php -l "$f" > /dev/null || { echo "SYNTAX-FAIL $f"; fail=1; }
+          done < <(find api -name '*.php' -print0)
+          [ "$fail" = 0 ] || exit 1
+          echo all-php-ok
+          rm -f nginx-*.conf
+          cp -r . "$WEBROOT/"
+          grep -qF "$BUNDLE" "$WEBROOT/index.html" || { echo "index.html does not reference $BUNDLE"; exit 1; }
+          echo "live: $BUNDLE"
+          REMOTE
+
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
