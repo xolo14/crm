@@ -485,6 +485,24 @@ function paymentLinkReceiptDownloadFilename(array $row): string
  */
 function paymentLinkReceiptRegenerateLatestPdf(array $row): array
 {
+    // Links tied to a student: the download is that student's one invoice (all installments).
+    $candidateId = trim((string) ($row['candidate_id'] ?? ''));
+    if ($candidateId !== '') {
+        try {
+            require_once __DIR__ . '/lib/ManualPaymentInvoice.php';
+            $sdb = paymentLinksDb();
+            $cand = studentInvoiceLoadCandidate($sdb, $candidateId);
+            if (is_array($cand)) {
+                $sc = studentInvoiceContext($sdb, $cand, null);
+                $spath = manualPaymentInvoiceWritePdf($sc);
+                if ($spath !== null && $spath !== '') {
+                    return ['path' => $spath, 'ok' => true, 'filename' => manualPaymentInvoiceDownloadName($sc)];
+                }
+            }
+        } catch (Throwable $e) {
+            error_log('[payment_receipt] student invoice for download: ' . $e->getMessage());
+        }
+    }
     $invoiceNumber = trim((string) ($row['invoice_number'] ?? ''));
     if ($invoiceNumber === '') {
         $invoiceNumber = paymentLinkReceiptMakeInvoiceNumber($row, '');
@@ -741,69 +759,32 @@ function paymentLinkDeliverReceipt(
     $cumulativeRupees = $amountPaidPaise / 100;
     $totalRupees = $totalAmountPaise / 100;
 
+    $pdfPath = null;
+    $customerName = trim((string) ($row['customer_name'] ?? 'Customer'));
     try {
-        $pdfPath = paymentLinkReceiptGenerateInvoicePdf(
+        // Same branded email and one-per-student invoice as approved manual payments
+        // (lib/ManualPaymentInvoice.php): every installment so far, total paid, balance.
+        require_once __DIR__ . '/lib/ManualPaymentInvoice.php';
+        $built = studentInvoiceBuildForLinkPayment(
             $row,
-            $rzpLink,
-            $paymentEntity,
             $amountThisRupees,
             $cumulativeRupees,
-            $invoiceNumber,
-            $paymentId,
-            $isPartial,
-        );
-
-        $customerName = trim((string) ($row['customer_name'] ?? 'Customer'));
-        $description = trim((string) ($row['description'] ?? ''));
-        $html = syncpediaBuildPaymentReceiptEmailHtml(
-            $customerName,
-            $amountThisRupees,
             $totalRupees,
-            $cumulativeRupees,
-            $invoiceNumber,
             $paymentId,
-            $description,
-            $isPartial,
+            is_array($paymentEntity) ? $paymentEntity : null,
+            $invoiceNumber,
         );
-
-        $subject = $isPartial
-            ? 'Partial payment received — INR ' . number_format($amountThisRupees, 2) . ' (Invoice attached)'
-            : 'Payment received — INR ' . number_format($amountThisRupees, 2) . ' (Invoice attached)';
-
-        $plain = "Dear {$customerName},\n\n"
-            . 'We received your payment of INR ' . number_format($amountThisRupees, 2) . ".\n"
-            . "Invoice number: {$invoiceNumber}\n";
-        if ($paymentId !== '') {
-            $plain .= "Payment ID: {$paymentId}\n";
-        }
-        if ($isPartial) {
-            $plain .= 'Paid so far: INR ' . number_format($cumulativeRupees, 2)
-                . ' of INR ' . number_format($totalRupees, 2) . "\n";
-        }
-        $plain .= "\nYour invoice PDF is attached.\n\nRegards,\nSyncpedia";
-
-        $attachments = [];
-        if ($pdfPath !== null) {
-            $resolvedAttach = syncpediaDocumentStorageResolvePath($pdfPath);
-            if ($resolvedAttach !== null && is_file($resolvedAttach)) {
-                $isHtml = preg_match('/\.html?$/i', $resolvedAttach) === 1;
-                $attachments[] = [
-                    'path' => $resolvedAttach,
-                    'name' => syncpediaDocumentSafeFilename(
-                        $invoiceNumber . ($isHtml ? '.html' : '.pdf'),
-                    ),
-                ];
-            }
-        }
+        $invoiceNumber = $built['invoice_number'];
+        $pdfPath = $built['pdf_path'];
 
         $receiptOrgId = trim((string) ($row['org_id'] ?? ''));
         syncpediaSetMailContext($receiptOrgId !== '' ? $receiptOrgId : null, 'payment_receipts');
         $send = syncpediaSendPaymentReceiptEmail(
             $customerEmail,
-            $subject,
-            $html,
-            $plain,
-            $attachments,
+            $built['subject'],
+            $built['html'],
+            $built['plain'],
+            $built['attachments'],
         );
     } catch (Throwable $e) {
         paymentLinkReleaseReceiptClaim($plinkId, $previouslySentFor, $amountPaidPaise, $processed);

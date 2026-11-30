@@ -6,7 +6,7 @@ import { normalizeFresherPolicy, type FresherOrgPolicy } from '@/modules/fresher
 import { AUTH_PORTAL, loginPathFromSessionPortal } from '@/lib/portalAuth';
 
 import { getApiBase } from '@/lib/apiBase';
-import { getOrgScope, ORG_SCOPE_ALL, withOrgScope } from '@/hooks/useOrgScope';
+import { withOrgScope } from '@/hooks/useOrgScope';
 
 const API_BASE = getApiBase();
 
@@ -816,33 +816,15 @@ export const api = {
       request(`/manual-payments.php?action=delete&id=${encodeURIComponent(id)}`, {
         method: 'DELETE',
       }),
-    /** Invoice PDF for an approved manual payment (rebuilt with the latest totals). */
-    invoicePdf: (id: string) =>
-      requestBlob(`/manual-payments.php?action=invoice&id=${encodeURIComponent(id)}`),
-    /** Email (or with force, re-email) one approved payment's invoice to the student. */
+    /** The student's one invoice PDF (every installment, latest totals). */
+    studentInvoicePdf: (candidateId: string) =>
+      requestBlob(`/manual-payments.php?action=student_invoice&candidate_id=${encodeURIComponent(candidateId)}`),
+    /** Email the student the updated invoice for one approved manual payment (force = send again). */
     sendInvoice: (id: string, force = false) =>
       request(`/manual-payments.php?action=send_invoice&id=${encodeURIComponent(id)}`, {
         method: 'POST',
         body: JSON.stringify({ force }),
       }),
-    /** Approved payments whose invoice has not been emailed yet (optionally one candidate). */
-    invoiceStatus: (candidateId?: string, orgId?: string) => {
-      const q = new URLSearchParams({ action: 'invoice_status' });
-      if (candidateId) q.set('candidate_id', candidateId);
-      if (orgId) q.set('org_id', orgId);
-      return request(`/manual-payments.php?${q.toString()}`);
-    },
-    /** Email the next batch of not-yet-emailed invoices. Call again until remaining is 0. */
-    sendInvoices: ({ org_id, ...params }: { candidate_id?: string; limit?: number; exclude_ids?: string[]; org_id?: string }) => {
-      // POSTs do not get the super admin org picker added automatically; the backend needs it.
-      const q = new URLSearchParams({ action: 'send_invoices' });
-      const scope = org_id || getOrgScope();
-      if (scope && scope !== ORG_SCOPE_ALL) q.set('org_id', scope);
-      return request(`/manual-payments.php?${q.toString()}`, {
-        method: 'POST',
-        body: JSON.stringify(params),
-      });
-    },
   },
 
   paymentCandidates: {
