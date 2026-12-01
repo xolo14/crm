@@ -370,7 +370,7 @@ function manualPaymentInvoiceHtml(array $c): string
         . $historyRows . '</table></div>'
 
         . '<div style="margin:22px 26px 0;padding-top:12px;border-top:1px solid ' . $k['line'] . ';font-size:10px;color:' . $k['muted'] . ';">'
-        . 'Issued by ' . $h($c['org_name']) . ' for a payment recorded and approved in Syncpedia CRM'
+        . 'Issued by ' . $h($c['org_name']) . ' for payments received and recorded in Syncpedia CRM'
         . ($c['collected_by'] !== '' ? ' (collected by ' . $h($c['collected_by']) . ')' : '')
         . '. This is a computer-generated receipt.</div>'
         . '<table width="100%" cellpadding="0" cellspacing="0" style="margin-top:16px;background:' . $k['deep'] . ';"><tr>'
@@ -748,6 +748,10 @@ function studentInvoiceBuildForLinkPayment(
     ]);
     // This email is about the payment that just arrived, whatever the ledger's row says.
     $c['amount'] = $amountThisRupees;
+    // No course on the lead: show what the payment link was for (its description), as receipts did before.
+    if ($c['course'] === '') {
+        $c['course'] = trim((string) ($linkRow['description'] ?? ''));
+    }
     return array_merge(['invoice_number' => $c['invoice_number']], studentInvoiceBuildMail($c));
 }
 
