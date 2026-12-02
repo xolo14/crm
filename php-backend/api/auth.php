@@ -159,6 +159,9 @@ function authLoginSuccessResponse(PDO $db, array $user): array {
     $tokenOrgId = $user['org_id'] ?? null;
     if ($normalizedRole === 'super_admin') {
         $tokenOrgId = null;
+        // Super admin may be signed in on one device at a time: a new sign-in (any of the
+        // login emails — they all open this one account) invalidates every older session.
+        syncpediaBumpUserTokenVersion($db, (string) $user['id']);
     }
     $token = createToken($user['id'], $user['role'], $tokenOrgId, null, syncpediaIsMobileAppClient());
     syncpediaIssueAuthCookie($token);
@@ -314,6 +317,50 @@ function syncpediaResolveSuperAdminUserByLoginEmail(PDO $db, string $email): ?ar
         return null;
     }
     return $user;
+}
+
+/** One-time 6-digit codes for Super Admin sign-in (fallback when Google sign-in fails). */
+function ensureSuperAdminLoginCodesTable(PDO $db): void
+{
+    static $ok = false;
+    if ($ok) {
+        return;
+    }
+    try {
+        $db->exec(
+            "CREATE TABLE IF NOT EXISTS super_admin_login_codes (
+                id CHAR(36) NOT NULL,
+                user_id CHAR(36) NOT NULL,
+                email VARCHAR(255) NOT NULL,
+                code_hash VARCHAR(255) NOT NULL,
+                attempts INT NOT NULL DEFAULT 0,
+                expires_at DATETIME NOT NULL,
+                used_at DATETIME DEFAULT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                KEY idx_sa_code_email (email),
+                KEY idx_sa_code_user (user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        );
+    } catch (Throwable $e) {
+        error_log('[auth] super_admin_login_codes: ' . $e->getMessage());
+    }
+    $ok = true;
+}
+
+function syncpediaSuperAdminLoginCodeEmailHtml(string $name, string $code): string
+{
+    $h = static fn (string $v): string => htmlspecialchars($v, ENT_QUOTES, 'UTF-8');
+    return '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;background:#EEF3EF;">'
+        . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#EEF3EF;"><tr><td align="center" style="padding:24px 10px;">'
+        . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#ffffff;border-radius:10px;overflow:hidden;font-family:Arial,Helvetica,sans-serif;">'
+        . '<tr><td style="background:#00381F;padding:18px 22px;color:#A0F858;font-size:12px;letter-spacing:2px;font-weight:bold;">SUPER ADMIN SIGN-IN</td></tr>'
+        . '<tr><td style="background:#A0F858;height:4px;font-size:0;line-height:0;">&nbsp;</td></tr>'
+        . '<tr><td style="padding:26px 24px 8px;color:#0E1A14;font-size:14px;">Hi ' . $h($name !== '' ? $name : 'there') . ',</td></tr>'
+        . '<tr><td style="padding:0 24px;color:#0E1A14;font-size:14px;line-height:1.5;">Use this code to sign in to the Syncpedia Super Admin portal. It expires in 10 minutes and works once.</td></tr>'
+        . '<tr><td align="center" style="padding:22px 24px;"><div style="display:inline-block;background:#F4FEEB;border:1px solid #A0F858;border-radius:8px;padding:14px 22px;font-size:30px;font-weight:bold;letter-spacing:8px;color:#00381F;font-family:Consolas,monospace;">' . $h($code) . '</div></td></tr>'
+        . '<tr><td style="padding:0 24px 24px;color:#5E6E66;font-size:12px;line-height:1.5;">Signing in here signs the Super Admin account out on every other device. If you did not ask for this code, ignore this email and nobody can sign in with it.</td></tr>'
+        . '</table></td></tr></table></body></html>';
 }
 
 function syncpediaRoleRequiresEmailChangeOtp(string $role): bool
@@ -506,6 +553,84 @@ if ($method === 'POST') {
             ], 503);
         }
         respond(['message' => $genericMsg]);
+    }
+
+    if ($action === 'request_super_admin_login_code') {
+        syncpediaRateLimitConsume('sa_login_code', 5, 900);
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            respond(['error' => 'Enter a valid email address'], 400);
+        }
+        syncpediaRateLimitConsumeByKey(hash('sha256', 'sa_login_code|' . $email), 5, 900);
+        $generic = ['message' => 'If this is one of the Super Admin login emails, a 6-digit code has been sent to it. It expires in 10 minutes.'];
+        $user = syncpediaResolveSuperAdminUserByLoginEmail($db, $email);
+        if (!$user || !(int) ($user['is_active'] ?? 0)) {
+            respond($generic);
+        }
+        ensureSuperAdminLoginCodesTable($db);
+        $db->prepare('DELETE FROM super_admin_login_codes WHERE user_id = ? AND email = ?')->execute([(string) $user['id'], $email]);
+        $code = sprintf('%06d', random_int(0, 999999));
+        $codeId = generateUUID();
+        $db->prepare(
+            'INSERT INTO super_admin_login_codes (id, user_id, email, code_hash, expires_at) VALUES (?, ?, ?, ?, ?)'
+        )->execute([$codeId, (string) $user['id'], $email, password_hash($code, PASSWORD_DEFAULT), gmdate('Y-m-d H:i:s', time() + 600)]);
+
+        $mailOrgId = trim((string) ($user['org_id'] ?? ''));
+        if ($mailOrgId === '') {
+            $syncOrg = $db->query("SELECT id FROM organizations WHERE LOWER(TRIM(slug)) = 'syncpedia' LIMIT 1");
+            $mailOrgId = trim((string) ($syncOrg ? ($syncOrg->fetchColumn() ?: '') : ''));
+        }
+        syncpediaSetMailContext($mailOrgId !== '' ? $mailOrgId : null, 'password_reset');
+        $send = syncpediaSendHtmlEmail(
+            $email,
+            'Your Syncpedia Super Admin sign-in code: ' . $code,
+            syncpediaSuperAdminLoginCodeEmailHtml(trim((string) ($user['full_name'] ?? '')), $code),
+            'password_reset',
+        );
+        if (empty($send['ok'])) {
+            $db->prepare('DELETE FROM super_admin_login_codes WHERE id = ?')->execute([$codeId]);
+            respond(['error' => 'Could not send the code email. ' . (string) ($send['error'] ?? 'Email send failed')], 503);
+        }
+        syncpediaAuditLog($db, ['user_id' => $user['id'], 'org_id' => $user['org_id'] ?? null], 'requested', 'auth', (string) $user['id'], 'Super admin sign-in code sent to ' . $email);
+        respond($generic);
+    }
+
+    if ($action === 'verify_super_admin_login_code') {
+        syncpediaRateLimitConsume('sa_login_code_verify', 15, 900);
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        $code = preg_replace('/\D/', '', (string) ($input['code'] ?? '')) ?? '';
+        if ($email === '' || strlen($code) !== 6) {
+            respond(['error' => 'Enter your email and the 6-digit code'], 400);
+        }
+        ensureSuperAdminLoginCodesTable($db);
+        $st = $db->prepare(
+            'SELECT id, user_id, code_hash, attempts, expires_at FROM super_admin_login_codes
+             WHERE email = ? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1'
+        );
+        $st->execute([$email]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        $exp = $row ? strtotime((string) $row['expires_at'] . ' UTC') : false;
+        $invalid = 'This code is invalid or has expired. Request a new code.';
+        if (!$row || $exp === false || $exp < time() || (int) $row['attempts'] >= 5) {
+            respond(['error' => $invalid], 401);
+        }
+        if (!password_verify($code, (string) $row['code_hash'])) {
+            $db->prepare('UPDATE super_admin_login_codes SET attempts = attempts + 1 WHERE id = ?')->execute([(string) $row['id']]);
+            $left = max(0, 4 - (int) $row['attempts']);
+            respond(['error' => $left > 0 ? "Incorrect code. {$left} attempt(s) left." : $invalid], 401);
+        }
+        // Single use: only the request that flips used_at signs in.
+        $use = $db->prepare('UPDATE super_admin_login_codes SET used_at = UTC_TIMESTAMP() WHERE id = ? AND used_at IS NULL');
+        $use->execute([(string) $row['id']]);
+        if ($use->rowCount() < 1) {
+            respond(['error' => $invalid], 401);
+        }
+        $user = syncpediaResolveSuperAdminUserByLoginEmail($db, $email);
+        if (!$user || (string) $user['id'] !== (string) $row['user_id']) {
+            respond(['error' => 'This email is no longer allowed for Super Admin sign-in.'], 403);
+        }
+        syncpediaAuditLog($db, ['user_id' => $user['id'], 'org_id' => $user['org_id'] ?? null], 'logged_in', 'auth', (string) $user['id'], 'Super admin logged in with an email code (' . $email . ')');
+        respond(authLoginSuccessResponse($db, $user));
     }
 
     if ($action === 'request_super_admin_email_login') {
@@ -814,6 +939,10 @@ if ($method === 'POST') {
         // that the account exists and is deactivated, without ever knowing the real password.
         if (!(int)($user['is_active'] ?? 0)) {
             respond(['error' => 'This account is deactivated. Ask your administrator to re-enable it.'], 403);
+        }
+        // Super Admin never signs in with a password: Google, or a code sent to a login email.
+        if (normalizeRoleForPortal((string) ($user['role'] ?? '')) === 'super_admin') {
+            respond(['error' => 'Super Admin signs in with Google, or with a code sent to your email, at /super_admin.'], 403);
         }
 
         syncpediaAuditLog($db, ['user_id' => $user['id'], 'org_id' => $user['org_id'] ?? null], 'logged_in', 'auth', (string) $user['id'], 'User logged in');

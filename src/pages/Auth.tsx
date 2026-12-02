@@ -4,7 +4,6 @@ import { useAuth } from "@/hooks/useAuth";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { PasswordInput } from "@/components/ui/password-input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useToast } from "@/hooks/use-toast";
@@ -12,7 +11,6 @@ import loginHero from "@/assets/login-hero.webp";
 import superAdminMark from "@/assets/syncpedia-super-admin.png";
 import { AUTH_PORTAL, pathnameToAuthRoleParam } from "@/lib/portalAuth";
 import { HostingerSetupBanner } from "@/components/HostingerSetupBanner";
-import { ForgotPasswordFlow } from "@/components/auth/ForgotPasswordFlow";
 import { GoogleSignInButton } from "@/components/auth/GoogleSignInButton";
 import { getPostLoginPath, isSuperAdminPortalRole } from "@/lib/postLoginRoute";
 import { normalizeAppRole } from "@/lib/roleUtils";
@@ -31,15 +29,16 @@ export default function Auth() {
 }
 
 function SuperAdminAuth() {
-  const { user, loading, signIn, signInWithGoogle, signOut } = useAuth();
+  const { user, loading, signInWithGoogle, signInWithSuperAdminCode, signOut } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
 
   const [loginEmail, setLoginEmail] = useState("");
-  const [loginPassword, setLoginPassword] = useState("");
+  const [loginCode, setLoginCode] = useState("");
+  /** Fallback when Google sign-in fails: "email" = ask for a code, "code" = enter it. */
+  const [codeStep, setCodeStep] = useState<"email" | "code">("email");
   const [submitting, setSubmitting] = useState(false);
   const [googleClientId, setGoogleClientId] = useState("");
-  const [forgotOpen, setForgotOpen] = useState(false);
   const wrongPortalSignOutRef = useRef(false);
 
   const roleMatchesPortal = (rawRole?: string | null) => isSuperAdminPortalRole(normalizeAppRole(rawRole));
@@ -107,17 +106,36 @@ function SuperAdminAuth() {
     return <Navigate to={getPostLoginPath(user.role)} replace />;
   }
 
-  const handlePasswordLogin = async (e: React.FormEvent) => {
+  const requestCode = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const email = loginEmail.trim();
+    if (!email) return;
+    setSubmitting(true);
+    try {
+      const res = await api.auth.requestSuperAdminLoginCode(email);
+      setLoginCode("");
+      setCodeStep("code");
+      toast({ title: "Check your email", description: res?.message || "A 6-digit code has been sent." });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Something went wrong";
+      toast({ variant: "destructive", title: "Could not send the code", description: message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCodeLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     try {
-      await signIn(loginEmail.trim(), loginPassword);
+      await signInWithSuperAdminCode(loginEmail.trim(), loginCode.trim());
       await finalizePortalAndNavigate();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Something went wrong";
-      toast({ variant: "destructive", title: "Login failed", description: message });
+      toast({ variant: "destructive", title: "Sign-in failed", description: message });
+    } finally {
+      setSubmitting(false);
     }
-    setSubmitting(false);
   };
 
   const handleGoogleCredential = async (credential: string) => {
@@ -171,7 +189,7 @@ function SuperAdminAuth() {
             <Card className="border-border/50 shadow-xl shadow-primary/5 rounded-2xl">
               <CardHeader className="text-center pb-2 px-5 sm:px-6 pt-6">
                 <CardTitle className="text-xl font-bold">{SUPER_ADMIN_PORTAL.label}</CardTitle>
-                <CardDescription>Sign in with Google, or email and password</CardDescription>
+                <CardDescription>Sign in with Google. If Google sign-in fails, get a code by email.</CardDescription>
               </CardHeader>
               <CardContent className="px-5 sm:px-6 pb-6">
                 {googleClientId ? (
@@ -191,42 +209,60 @@ function SuperAdminAuth() {
                     </div>
                   </>
                 ) : null}
-                <form onSubmit={handlePasswordLogin} className="space-y-4">
-                  <div className="space-y-2">
-                    <Label className="text-sm">Email</Label>
-                    <Input
-                      type="email"
-                      required
-                      value={loginEmail}
-                      onChange={(e) => setLoginEmail(e.target.value)}
-                      placeholder="you@syncpedia.in"
-                      maxLength={255}
-                      className="h-12 rounded-xl"
-                      autoComplete="username"
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="text-sm">Password</Label>
-                    <PasswordInput
-                      required
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="h-12 rounded-xl"
-                      autoComplete="current-password"
-                    />
-                  </div>
-                  <Button type="submit" className="w-full h-12 rounded-xl text-sm font-semibold" disabled={submitting}>
-                    {submitting ? "Logging in…" : "Login"}
-                  </Button>
-                </form>
-                <button
-                  type="button"
-                  className="text-xs text-primary hover:underline w-full text-center mt-4"
-                  onClick={() => setForgotOpen(true)}
-                >
-                  Forgot password?
-                </button>
+                {codeStep === "email" ? (
+                  <form onSubmit={(e) => void requestCode(e)} className="space-y-4">
+                    <div className="space-y-2">
+                      <Label htmlFor="sa-login-email" className="text-sm">Email</Label>
+                      <Input
+                        id="sa-login-email"
+                        type="email"
+                        required
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        placeholder="you@syncpedia.in"
+                        maxLength={255}
+                        className="h-12 rounded-xl"
+                        autoComplete="username"
+                      />
+                      <p className="text-xs text-muted-foreground">Use one of your Super Admin login emails.</p>
+                    </div>
+                    <Button type="submit" variant="outline" className="w-full h-12 rounded-xl text-sm font-semibold" disabled={submitting}>
+                      {submitting ? "Sending code…" : "Email me a sign-in code"}
+                    </Button>
+                  </form>
+                ) : (
+                  <form onSubmit={(e) => void handleCodeLogin(e)} className="space-y-4">
+                    <div className="space-y-2">
+                      <Label htmlFor="sa-login-code" className="text-sm">6-digit code</Label>
+                      <Input
+                        id="sa-login-code"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        required
+                        value={loginCode}
+                        onChange={(e) => setLoginCode(e.target.value.replace(/[^0-9]/g, "").slice(0, 6))}
+                        placeholder="123456"
+                        className="h-12 rounded-xl text-center text-lg tracking-[0.4em]"
+                        autoFocus
+                      />
+                      <p className="text-xs text-muted-foreground">Sent to {loginEmail.trim()}. It expires in 10 minutes.</p>
+                    </div>
+                    <Button type="submit" className="w-full h-12 rounded-xl text-sm font-semibold" disabled={submitting || loginCode.length !== 6}>
+                      {submitting ? "Signing in…" : "Sign in"}
+                    </Button>
+                    <div className="flex items-center justify-between text-xs">
+                      <button type="button" className="text-primary hover:underline" onClick={() => setCodeStep("email")} disabled={submitting}>
+                        Use a different email
+                      </button>
+                      <button type="button" className="text-primary hover:underline" onClick={() => void requestCode()} disabled={submitting}>
+                        Send a new code
+                      </button>
+                    </div>
+                  </form>
+                )}
+                <p className="text-[11px] text-muted-foreground text-center mt-4">
+                  Signing in here signs Super Admin out on any other device.
+                </p>
                 <p className="text-[11px] text-muted-foreground text-center mt-4">
                   Org admins and staff use the{" "}
                   <a href={AUTH_PORTAL.login} className="text-primary hover:underline">
@@ -240,7 +276,6 @@ function SuperAdminAuth() {
         </div>
       </div>
 
-      <ForgotPasswordFlow open={forgotOpen} onOpenChange={setForgotOpen} loginPath={AUTH_PORTAL.superAdmin} />
     </>
   );
 }

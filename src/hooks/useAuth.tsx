@@ -38,6 +38,8 @@ interface AuthContextType {
   sessionVerified: boolean;
   signIn: (email: string, password: string) => Promise<void>;
   signInWithGoogle: (credential: string, portal?: 'super_admin') => Promise<void>;
+  /** Super Admin: sign in with the 6-digit code emailed to a login email. */
+  signInWithSuperAdminCode: (email: string, code: string) => Promise<void>;
   signUp: (email: string, password: string, fullName: string, role?: string, inviteCode?: string) => Promise<void>;
   signOut: () => Promise<void>;
   switchOrg: (orgId: string | null) => Promise<void>;
@@ -132,6 +134,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setOrganization(data.organization ?? null);
   }, []);
 
+  const signInWithSuperAdminCode = useCallback(async (email: string, code: string) => {
+    const data = await api.auth.verifySuperAdminLoginCode(email, code);
+    setUser(data.user);
+    setOrganization(data.organization ?? null);
+  }, []);
+
   const signUp = useCallback(async (email: string, password: string, fullName: string, role?: string, inviteCode?: string) => {
     const data = await api.auth.signup(email, password, fullName, role, inviteCode);
     setUser(data.user);
@@ -193,6 +201,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionVerified,
       signIn,
       signInWithGoogle,
+      signInWithSuperAdminCode,
       signUp,
       signOut,
       switchOrg,
@@ -208,6 +217,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionVerified,
       signIn,
       signInWithGoogle,
+      signInWithSuperAdminCode,
       signUp,
       signOut,
       switchOrg,

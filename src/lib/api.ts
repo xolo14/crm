@@ -307,6 +307,22 @@ export const api = {
       }
       return data;
     },
+    /** Super Admin fallback sign-in: email a one-time 6-digit code to one of the login emails. */
+    requestSuperAdminLoginCode: (email: string) =>
+      request('/auth.php?action=request_super_admin_login_code', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }) as Promise<{ message?: string }>,
+    verifySuperAdminLoginCode: async (email: string, code: string) => {
+      const data = await request('/auth.php?action=verify_super_admin_login_code', {
+        method: 'POST',
+        body: JSON.stringify({ email, code }),
+      });
+      setToken(data.token);
+      setStoredUser(data.user);
+      if (data.organization) setStoredOrg(data.organization);
+      return data;
+    },
     listSuperAdminLoginEmails: () =>
       request('/auth.php?action=list_super_admin_login_emails', { method: 'POST', body: '{}' }),
     saveSuperAdminLoginEmails: (emails: string[]) =>
