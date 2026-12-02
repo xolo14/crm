@@ -76,6 +76,28 @@ if ($method === 'GET') {
         }
     }
 
+    // Address the certificate was issued to (stored with its PDF), so "Send email" on a
+    // never-emailed certificate can prefill the recipient.
+    $issuedEmailByCert = [];
+    if ($ids) {
+        try {
+            $artOrg = orgFilter($tokenData, 'cia', $db);
+            $in = implode(',', array_fill(0, count($ids), '?'));
+            $artStmt = $db->prepare("SELECT cia.sync_id, cia.student_email FROM certificate_issue_artifacts cia
+                WHERE cia.sync_id IN ({$in}) AND {$artOrg['where']} AND COALESCE(cia.student_email, '') <> ''
+                ORDER BY cia.created_at DESC");
+            $artStmt->execute(array_merge($ids, $artOrg['params']));
+            while ($art = $artStmt->fetch(PDO::FETCH_ASSOC)) {
+                $cid = trim((string) ($art['sync_id'] ?? ''));
+                if ($cid !== '' && !isset($issuedEmailByCert[$cid])) {
+                    $issuedEmailByCert[$cid] = trim((string) ($art['student_email'] ?? ''));
+                }
+            }
+        } catch (Throwable $e) {
+            error_log('[issued-certificates] recipient email: ' . $e->getMessage());
+        }
+    }
+
     foreach ($rows as &$row) {
         if (isset($row['cert_type'])) {
             $row['cert_type'] = certNormalizeType($row['cert_type']);
@@ -86,6 +108,7 @@ if ($method === 'GET') {
         $row['email_error'] = is_array($mail) ? ($mail['email_error'] ?? null) : null;
         $row['email_to'] = is_array($mail) ? ($mail['email_to'] ?? null) : null;
         $row['email_sent_at'] = is_array($mail) ? ($mail['email_sent_at'] ?? null) : null;
+        $row['recipient_email'] = $issuedEmailByCert[$cid] ?? null;
     }
     unset($row);
     respond(['data' => $rows]);

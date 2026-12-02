@@ -468,6 +468,8 @@ interface IssuedCertificate {
   emailError?: string | null;
   emailTo?: string | null;
   emailSentAt?: string | null;
+  /** Address stored when the certificate was issued (prefills a first "Send email"). */
+  recipientEmail?: string | null;
 }
 
 interface VerifyPayload {
@@ -5101,6 +5103,62 @@ function IssuedCertificatesTable({
 }) {
   const { toast } = useToast();
   const [resendingId, setResendingId] = useState<string | null>(null);
+  /** First send for a certificate issued without an email: ask for the address, then send. */
+  const [firstSendCert, setFirstSendCert] = useState<IssuedCertificate | null>(null);
+  const [firstSendTo, setFirstSendTo] = useState("");
+  const [firstSending, setFirstSending] = useState(false);
+
+  const openFirstSend = (c: IssuedCertificate) => {
+    setFirstSendTo(String(c.recipientEmail || "").trim());
+    setFirstSendCert(c);
+  };
+
+  const sendFirstEmail = async () => {
+    const c = firstSendCert;
+    if (!c || firstSending) return;
+    const to = firstSendTo.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+      toast({ variant: "destructive", title: "Enter a valid email address" });
+      return;
+    }
+    // Same template mail (subject/body) and stored PDF the Issue wizard uses.
+    const template = templates.find((t) => t.id === c.templateId) || null;
+    const mailCfg = parseCertMailConfig(template);
+    const emailValues: Record<string, string> = {
+      recipient_name: c.recipientName,
+      candidate_name: c.recipientName,
+      recipient_email: to,
+      cert_id: c.id,
+      certificate_id: c.id,
+      CertID: c.id,
+      course_name: c.courseName,
+      domain_name: c.courseName,
+      issue_date: c.issueDate,
+      date: c.issueDate,
+      company_name: String(template?.fields.companyName || "").trim(),
+    };
+    setFirstSending(true);
+    setResendingId(c.id);
+    try {
+      await api.certificates.sendEmail({
+        certificateId: c.id,
+        to,
+        subject: applyCertPlaceholders(mailCfg.mail_subject, emailValues),
+        // HTML-context rendering: escapes recipient/cert values before they reach the email body.
+        body: applyCertPlaceholdersHtml(mailCfg.mail_body, emailValues),
+        attachmentUrl: `/api/certificates.php?action=pdf&certificate_id=${encodeURIComponent(c.id)}`,
+        attachmentName: `Certificate_${c.recipientName.replace(/\s+/g, "_")}_${c.id}.pdf`,
+      });
+      toast({ title: "Certificate email sent", description: `Sent to ${to}` });
+      setFirstSendCert(null);
+    } catch (e: any) {
+      toast({ variant: "destructive", title: "Email send failed", description: e?.message || "Try again." });
+    } finally {
+      setFirstSending(false);
+      setResendingId(null);
+      onEmailResent?.();
+    }
+  };
 
   const resendEmail = async (c: IssuedCertificate) => {
     if (resendingId) return;
@@ -5244,14 +5302,23 @@ function IssuedCertificatesTable({
                             <Eye className="h-4 w-4" /> Preview
                           </DropdownMenuItem>
                           {canResend ? (
-                            <DropdownMenuItem
-                              onClick={() => void resendEmail(c)}
-                              disabled={!c.emailStatus || c.status !== "issued"}
-                              className="gap-2"
-                            >
-                              <Send className="h-4 w-4" />
-                              {c.emailStatus ? "Resend email" : "Resend email (not emailed yet)"}
-                            </DropdownMenuItem>
+                            c.emailStatus ? (
+                              <DropdownMenuItem
+                                onClick={() => void resendEmail(c)}
+                                disabled={c.status !== "issued"}
+                                className="gap-2"
+                              >
+                                <Send className="h-4 w-4" /> Resend email
+                              </DropdownMenuItem>
+                            ) : (
+                              <DropdownMenuItem
+                                onClick={() => openFirstSend(c)}
+                                disabled={c.status !== "issued"}
+                                className="gap-2"
+                              >
+                                <Send className="h-4 w-4" /> Send email
+                              </DropdownMenuItem>
+                            )
                           ) : null}
                           <DropdownMenuItem
                             onClick={() => {
@@ -5322,6 +5389,48 @@ function IssuedCertificatesTable({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <Dialog open={!!firstSendCert} onOpenChange={(o) => !o && !firstSending && setFirstSendCert(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Send certificate email</DialogTitle>
+            <DialogDescription className="text-xs">
+              {firstSendCert
+                ? `Emails ${firstSendCert.recipientName}'s certificate PDF (${firstSendCert.id}) with the template's email message.`
+                : null}
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            className="space-y-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendFirstEmail();
+            }}
+          >
+            <Label htmlFor="cert-first-send-to">Recipient email</Label>
+            <Input
+              id="cert-first-send-to"
+              type="email"
+              inputMode="email"
+              autoComplete="email"
+              autoFocus
+              placeholder="name@example.com"
+              value={firstSendTo}
+              onChange={(e) => setFirstSendTo(e.target.value)}
+              disabled={firstSending}
+            />
+          </form>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setFirstSendCert(null)} disabled={firstSending}>
+              Cancel
+            </Button>
+            <Button className="gap-1.5" onClick={() => void sendFirstEmail()} disabled={firstSending || !firstSendTo.trim()}>
+              {firstSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+              {firstSending ? "Sending…" : "Send email"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={!!previewCertId} onOpenChange={(o) => !o && setPreviewCertId(null)}>
         <DialogContent className="max-w-4xl max-h-[min(90dvh,100%)]">
@@ -5848,6 +5957,7 @@ export default function CertificatesPage() {
           const emailError = String(row?.email_error || row?.emailError || "").trim();
           const emailTo = String(row?.email_to || row?.emailTo || "").trim();
           const emailSentAt = String(row?.email_sent_at || row?.emailSentAt || "").trim();
+          const recipientEmail = String(row?.recipient_email || row?.recipientEmail || "").trim();
           return {
             id: String(row?.id || "").trim(),
             templateId: String(row?.template_id || row?.templateId || "").trim(),
@@ -5866,6 +5976,7 @@ export default function CertificatesPage() {
             emailError: emailError || null,
             emailTo: emailTo || null,
             emailSentAt: emailSentAt || null,
+            recipientEmail: recipientEmail || null,
           };
         })
         .filter((c) => c.id && c.templateId && c.templateName && c.recipientName && c.courseName && c.issueDate && isIssuedCertificate(c));
