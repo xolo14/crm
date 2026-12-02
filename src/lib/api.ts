@@ -1578,6 +1578,12 @@ export const api = {
       attachmentUrl: string;
       attachmentName?: string;
     }) => request('/certificates.php?action=send_email', { method: 'POST', body: JSON.stringify(data) }),
+    /** Send the certificate's last email again (same subject, body and PDF); optional corrected "to". */
+    resendEmail: (certificateId: string, to?: string) =>
+      request('/certificates.php?action=resend_email', {
+        method: 'POST',
+        body: JSON.stringify({ certificateId, ...(to ? { to } : {}) }),
+      }),
     /** Issued certificate PDF bytes (same file attached to email). */
     pdf: (certificateId: string) =>
       requestBlob(

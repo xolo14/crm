@@ -19,6 +19,7 @@ import {
   QrCode,
   Trash2,
   Archive,
+  Ban,
   Send,
   Type,
   Image as ImageIcon,
@@ -5086,14 +5087,57 @@ function IssuedCertificatesTable({
   onRevoke,
   canDelete,
   onDelete,
+  canResend,
+  onEmailResent,
 }: {
   issuedCerts: IssuedCertificate[];
   templates: CertTemplate[];
   onRevoke: (id: string) => Promise<void>;
   canDelete?: boolean;
   onDelete?: (id: string) => Promise<void>;
+  canResend?: boolean;
+  /** Reload the list after a resend so the Email column shows the new attempt. */
+  onEmailResent?: () => void;
 }) {
   const { toast } = useToast();
+  const [resendingId, setResendingId] = useState<string | null>(null);
+
+  const resendEmail = async (c: IssuedCertificate) => {
+    if (resendingId) return;
+    const ok = await confirmAction({
+      title: `Resend the certificate email to ${c.recipientName}?`,
+      description: `The same email and certificate PDF go again to ${c.emailTo || "the address it was last sent to"}.`,
+      confirmLabel: "Resend",
+    });
+    if (!ok) return;
+    setResendingId(c.id);
+    try {
+      await api.certificates.resendEmail(c.id);
+      toast({ title: "Certificate email resent", description: c.emailTo ? `Sent to ${c.emailTo}` : undefined });
+    } catch (e: any) {
+      toast({ variant: "destructive", title: "Resend failed", description: e?.message || "Try again." });
+    } finally {
+      setResendingId(null);
+      onEmailResent?.();
+    }
+  };
+
+  const deleteCert = async (c: IssuedCertificate) => {
+    if (!onDelete) return;
+    if (!(await confirmAction({ title: `Delete the certificate for ${c.recipientName}?`, description: "This also removes the PDF from storage.", confirmLabel: "Delete", destructive: true }))) {
+      return;
+    }
+    void onDelete(c.id).then(
+      () => toast({ title: "Certificate deleted" }),
+      (e: any) => {
+        toast({
+          variant: "destructive",
+          title: "Could not delete",
+          description: e?.message || "Try again.",
+        });
+      },
+    );
+  };
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revoking, setRevoking] = useState(false);
   const [previewCertId, setPreviewCertId] = useState<string | null>(null);
@@ -5131,7 +5175,7 @@ function IssuedCertificatesTable({
                   <TableHead>Issue Date</TableHead>
                   <TableHead>Status</TableHead>
                   <TableHead>Email</TableHead>
-                  <TableHead>Actions</TableHead>
+                  <TableHead className="w-12 text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -5182,49 +5226,56 @@ function IssuedCertificatesTable({
                         ) : null}
                       </div>
                     </TableCell>
-                    <TableCell>
-                      <div className="flex flex-wrap gap-1">
-                        <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setPreviewCertId(c.id)}>
-                          Preview
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 text-xs text-muted-foreground"
-                          onClick={() => {
-                            if (c.status !== "issued") return;
-                            setConfirmRevokeId(c.id);
-                          }}
-                          disabled={c.status !== "issued"}
-                        >
-                          Revoke
-                        </Button>
-                        {canDelete && onDelete ? (
+                    <TableCell className="text-right">
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
                           <Button
                             variant="ghost"
                             size="sm"
-                            className="h-7 text-xs text-destructive hover:text-destructive"
-                            title="Delete certificate and PDF"
-                            onClick={async () => {
-                              if (!(await confirmAction({ title: `Delete the certificate for ${c.recipientName}?`, description: "This also removes the PDF from storage.", confirmLabel: "Delete", destructive: true }))) {
-                                return;
-                              }
-                              void onDelete(c.id).then(
-                                () => toast({ title: "Certificate deleted" }),
-                                (e: any) => {
-                                  toast({
-                                    variant: "destructive",
-                                    title: "Could not delete",
-                                    description: e?.message || "Try again.",
-                                  });
-                                },
-                              );
-                            }}
+                            className="h-8 w-8 p-0"
+                            aria-label={`Actions for ${c.recipientName}`}
+                            disabled={resendingId === c.id}
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            {resendingId === c.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <MoreHorizontal className="h-4 w-4" />}
                           </Button>
-                        ) : null}
-                      </div>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-52">
+                          <DropdownMenuItem onClick={() => setPreviewCertId(c.id)} className="gap-2">
+                            <Eye className="h-4 w-4" /> Preview
+                          </DropdownMenuItem>
+                          {canResend ? (
+                            <DropdownMenuItem
+                              onClick={() => void resendEmail(c)}
+                              disabled={!c.emailStatus || c.status !== "issued"}
+                              className="gap-2"
+                            >
+                              <Send className="h-4 w-4" />
+                              {c.emailStatus ? "Resend email" : "Resend email (not emailed yet)"}
+                            </DropdownMenuItem>
+                          ) : null}
+                          <DropdownMenuItem
+                            onClick={() => {
+                              if (c.status !== "issued") return;
+                              setConfirmRevokeId(c.id);
+                            }}
+                            disabled={c.status !== "issued"}
+                            className="gap-2"
+                          >
+                            <Ban className="h-4 w-4" /> Revoke
+                          </DropdownMenuItem>
+                          {canDelete && onDelete ? (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                onClick={() => void deleteCert(c)}
+                                className="gap-2 text-destructive focus:text-destructive"
+                              >
+                                <Trash2 className="h-4 w-4" /> Delete
+                              </DropdownMenuItem>
+                            </>
+                          ) : null}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </TableCell>
                   </TableRow>
                   );
@@ -5709,6 +5760,8 @@ export default function CertificatesPage() {
   const { toast } = useToast();
   const { organization, role } = useAuth();
   const canDeleteIssued = normalizeAppRole(role) === "super_admin" || normalizeAppRole(role) === "org";
+  // Same roles the server allows to send certificate emails.
+  const canResendIssued = ["super_admin", "org", "manager", "operational_manager"].includes(normalizeAppRole(role));
 
   const [claimedPrefix, setClaimedPrefix] = useState(() => normalizeCertPrefix(organization?.cert_prefix));
 
@@ -6150,6 +6203,8 @@ export default function CertificatesPage() {
               onRevoke={revokeIssued}
               canDelete={canDeleteIssued}
               onDelete={deleteIssued}
+              canResend={canResendIssued}
+              onEmailResent={() => void fetchIssuedCertificates()}
             />
           )}
         </TabsContent>

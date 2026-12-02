@@ -417,9 +417,37 @@ if ($method === 'POST' && $action === 'issue') {
     ]);
 }
 
-if ($method === 'POST' && $action === 'send_email') {
+if ($method === 'POST' && ($action === 'send_email' || $action === 'resend_email')) {
     requireRole($tokenData, ['admin', 'super_admin', 'manager']);
     $input = getInput();
+    if ($action === 'resend_email') {
+        // Resend = the certificate's last composed email (to / cc / bcc / subject / body), sent again
+        // with the same PDF. An optional "to" sends it to a corrected address instead.
+        $resendId = trim((string) ($input['certificateId'] ?? ''));
+        if ($resendId === '') {
+            respond(['error' => 'certificateId is required'], 400);
+        }
+        $logOrg = orgFilter($tokenData, 'cel', $db);
+        $lastStmt = $db->prepare("SELECT cel.* FROM certificate_email_logs cel
+            WHERE cel.certificate_id = ? AND {$logOrg['where']}
+              AND COALESCE(cel.subject, '') <> '' AND COALESCE(cel.body, '') <> ''
+            ORDER BY cel.created_at DESC LIMIT 1");
+        $lastStmt->execute(array_merge([$resendId], $logOrg['params']));
+        $last = $lastStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$last) {
+            respond(['error' => 'This certificate has not been emailed yet. Use Issue & Compose Email to send it the first time.'], 400);
+        }
+        $overrideTo = trim((string) ($input['to'] ?? ''));
+        $input = [
+            'certificateId' => $resendId,
+            'to' => $overrideTo !== '' ? $overrideTo : (string) ($last['to_email'] ?? ''),
+            'cc' => (string) ($last['cc_email'] ?? ''),
+            'bcc' => (string) ($last['bcc_email'] ?? ''),
+            'subject' => (string) ($last['subject'] ?? ''),
+            'body' => (string) ($last['body'] ?? ''),
+            'attachmentUrl' => (string) ($last['attachment_url'] ?? ''),
+        ];
+    }
     $certificateId = trim((string) ($input['certificateId'] ?? ''));
     $to = trim((string) ($input['to'] ?? ''));
     $subject = trim((string) ($input['subject'] ?? ''));
