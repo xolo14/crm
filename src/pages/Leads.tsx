@@ -1436,11 +1436,13 @@ export default function Leads() {
   const handleBulkAutoAssign = async (count: number, repIds: string[], poolLeadIds?: string[]) => {
     setBulkAssigning(true);
     try {
-      // Trust IDs from the source dialog (may include already-assigned leads for reassign).
-      const pool = poolLeadIds?.length
-        ? leads.filter((l) => poolLeadIds.includes(l.id))
-        : leads.filter((l) => !l.assigned_to);
-      const toAssign = pool.slice(0, count);
+      // The source card's popup loads its own leads, so use its IDs as given. The page's own
+      // `leads` list is often empty (Leads shows server-side cards), which made every
+      // card's Bulk Auto-Assign end in "No leads to assign".
+      const poolIds: string[] = poolLeadIds?.length
+        ? Array.from(new Set(poolLeadIds.map(String)))
+        : leads.filter((l) => !l.assigned_to).map((l) => String(l.id));
+      const toAssign = poolIds.slice(0, count);
       if (toAssign.length === 0) {
         toast({
           variant: 'destructive',
@@ -1455,9 +1457,9 @@ export default function Leads() {
       }
       const repAssignments: Record<string, string[]> = {};
       repIds.forEach((id) => { repAssignments[id] = []; });
-      toAssign.forEach((lead, i) => {
+      toAssign.forEach((leadId, i) => {
         const repId = repIds[i % repIds.length];
-        repAssignments[repId].push(lead.id);
+        repAssignments[repId].push(leadId);
       });
       let totalAssigned = 0;
       let failed = 0;
