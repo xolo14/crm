@@ -613,6 +613,14 @@ export default function OfferLetters() {
   const [letterheadImage, setLetterheadImage] = useState<string>('');
   const [contentPadding, setContentPadding] = useState({ top: 55, right: 28, bottom: 25, left: 28 });
   const [saving, setSaving] = useState(false);
+  /** Template as last saved (or as opened), to tell whether the editor has unsaved changes. */
+  const savedFormRef = useRef<typeof templateForm | null>(null);
+  const templateFormRef = useRef(templateForm);
+  templateFormRef.current = templateForm;
+  const [, setSavedSnapshotTick] = useState(0);
+  /** A duplicate exists only in the editor until it is saved. */
+  const [editorIsUnsavedCopy, setEditorIsUnsavedCopy] = useState(false);
+  const [previewIsSample, setPreviewIsSample] = useState(false);
 
   // Multi-page support
   const [pages, setPages] = useState<string[]>([DEFAULT_TEMPLATE]);
@@ -743,6 +751,39 @@ export default function OfferLetters() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showEditor]);
 
+  // Remember the template as opened. Wait a moment so the canvas can tidy the HTML once;
+  // otherwise merely opening a template would count as an unsaved change.
+  useEffect(() => {
+    if (!showEditor) {
+      savedFormRef.current = null;
+      return;
+    }
+    const t = window.setTimeout(() => {
+      savedFormRef.current = { ...templateFormRef.current };
+      setSavedSnapshotTick((n) => n + 1);
+    }, 800);
+    return () => window.clearTimeout(t);
+  }, [showEditor]);
+
+  const editorDirty = showEditor && (
+    editorIsUnsavedCopy
+    || (savedFormRef.current !== null
+      && (Object.keys(templateForm) as (keyof typeof templateForm)[]).some(
+        (k) => templateForm[k] !== savedFormRef.current![k],
+      ))
+  );
+
+  // Closing the tab or reloading with unsaved template changes asks first.
+  useEffect(() => {
+    if (!editorDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [editorDirty]);
+
   const openNewTemplate = () => {
     setEditingTemplate(null);
     const { normalized, bodies, boxes } = normalizeOfferPages([DEFAULT_TEMPLATE]);
@@ -765,6 +806,7 @@ export default function OfferLetters() {
     setPageBodyBoxes(bodies);
     setLayoutLocked(false);
     setShowPlaceholderPanel(true);
+    setEditorIsUnsavedCopy(false);
     setShowEditor(true);
   };
 
@@ -803,7 +845,56 @@ export default function OfferLetters() {
     setContentPadding(paddings[0]);
     setLayoutLocked(true);
     setShowPlaceholderPanel(true);
+    setEditorIsUnsavedCopy(false);
     setShowEditor(true);
+  };
+
+  /** Back / Esc from the editor: ask before throwing away unsaved changes. */
+  const closeEditor = async () => {
+    if (editorDirty) {
+      const ok = await confirmAction({
+        title: 'Leave without saving?',
+        description: 'Your changes to this template will be lost.',
+        confirmLabel: 'Leave',
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    setEditorIsUnsavedCopy(false);
+    setShowEditor(false);
+  };
+
+  /** Realistic sample values so the preview reads like a real letter. */
+  const sampleOfferValues = (): Record<string, string> => {
+    const day = (offset: number) => format(new Date(Date.now() + offset * 86_400_000), 'dd MMM yyyy');
+    return withOfferFallbackValues({
+      candidate_name: 'Priya Sharma',
+      recipient_name: 'Priya Sharma',
+      recipient_email: 'priya.sharma@example.com',
+      role_title: templateForm.role_title || 'Software Engineer',
+      department: 'Engineering',
+      start_date: day(30),
+      salary: '₹6,00,000 per annum',
+      reporting_to: 'Ravi Kumar',
+      deadline: day(7),
+      sender_name: user?.full_name || 'HR Manager',
+      sender_title: 'HR Manager',
+      sender_email: 'hr@syncpedia.in',
+      company_name: 'Syncpedia Technologies',
+      company_address: 'Hyderabad, Telangana',
+      company_website: 'www.syncpedia.in',
+      company_phone: '+91 90000 00000',
+      ref_number: `OL-${new Date().getFullYear()}-1234`,
+      work_location: 'Hyderabad',
+      employment_type: 'Full-Time',
+      probation_period: '6 months',
+    });
+  };
+
+  const previewInEditor = () => {
+    setPreviewHtml(renderOfferPlaceholdersHtml(joinPages(pages), sampleOfferValues()));
+    setPreviewIsSample(true);
+    setShowPreview(true);
   };
 
   const syncTemplatFromPages = (pgs: string[]) => {
@@ -991,7 +1082,8 @@ export default function OfferLetters() {
     URL.revokeObjectURL(url);
   };
 
-  const saveTemplate = async () => {
+  const saveTemplate = async (opts?: { stayOpen?: boolean }) => {
+    if (saving) return;
     if (!templateForm.template_name.trim()) {
       toast({ variant: 'destructive', title: 'Name required', description: 'Please enter an offer letter template name.' });
       return;
@@ -1010,6 +1102,7 @@ export default function OfferLetters() {
       pdf_filename_pattern: templateForm.pdf_filename_pattern,
     };
     setSaving(true);
+    const savedForm = { ...templateForm };
     try {
       if (editingTemplate) {
         await api.offerLetters.updateTemplate(editingTemplate.id, {
@@ -1019,22 +1112,59 @@ export default function OfferLetters() {
           mail_json,
           status: 'active',
         });
-        toast({ title: 'Template updated' });
+        toast({ title: opts?.stayOpen ? 'Saved' : 'Template updated' });
       } else {
-        await api.offerLetters.createTemplate({
+        const res = (await api.offerLetters.createTemplate({
           template_name: templateForm.template_name,
           role_title: templateForm.role_title,
           html_content: templateForm.html_content,
           mail_json,
           status: 'active',
-        });
+        })) as { id?: string };
         toast({ title: 'Template created' });
+        if (opts?.stayOpen && res?.id) {
+          // Keep editing the template just created, so the next save updates it
+          // instead of creating another copy.
+          const now = new Date().toISOString();
+          setEditingTemplate({
+            id: String(res.id),
+            template_name: savedForm.template_name,
+            role_title: savedForm.role_title,
+            html_content: savedForm.html_content,
+            status: 'active',
+            created_by: String(user?.id || ''),
+            created_at: now,
+            updated_at: now,
+            mail_json,
+          });
+        }
       }
-      setShowEditor(false);
-      fetchData();
-    } catch (err: any) { toast({ variant: 'destructive', title: 'Error', description: err.message }); }
+      setEditorIsUnsavedCopy(false);
+      if (opts?.stayOpen) {
+        savedFormRef.current = savedForm;
+        setSavedSnapshotTick((n) => n + 1);
+      } else {
+        setShowEditor(false);
+      }
+      fetchData({ silent: true });
+    } catch (err: any) { toast({ variant: 'destructive', title: 'Could not save template', description: err.message }); }
     finally { setSaving(false); }
   };
+
+  // Ctrl+S / Cmd+S saves without leaving the editor.
+  const saveTemplateRef = useRef(saveTemplate);
+  saveTemplateRef.current = saveTemplate;
+  useEffect(() => {
+    if (!showEditor) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void saveTemplateRef.current({ stayOpen: true });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showEditor]);
 
   const deleteTemplate = async (id: string) => {
     if (!canDeleteLetters) {
@@ -1079,6 +1209,7 @@ export default function OfferLetters() {
     }
     const { normalized } = normalizeOfferPages(splitPages(html));
     setPreviewHtml(joinPages(normalized));
+    setPreviewIsSample(false);
     setShowPreview(true);
   };
 
@@ -1504,6 +1635,7 @@ export default function OfferLetters() {
     setContentPadding(extractPadding(normalized[0]));
     setLayoutLocked(true);
     setShowPlaceholderPanel(true);
+    setEditorIsUnsavedCopy(true);
     setShowEditor(true);
     toast({
       title: 'Duplicated',
@@ -1818,6 +1950,40 @@ export default function OfferLetters() {
   if (loading) return <div className="flex items-center justify-center h-64"><Loader2 className="h-8 w-8 animate-spin text-muted-foreground" /></div>;
 
   // Full-screen editor view
+  // Shared by the template list and the editor (the editor is a full-screen view).
+  const previewDialog = (
+        <Dialog open={showPreview} onOpenChange={setShowPreview}>
+          <DialogContent aria-describedby={undefined} className="max-w-4xl max-h-[min(90dvh,calc(100dvh-2rem))]">
+            <DialogHeader>
+              <DialogTitle>{previewIsSample ? 'Preview with sample details (A4)' : 'Template Preview (A4)'}</DialogTitle>
+              {previewIsSample ? (
+                <p className="text-xs text-muted-foreground">
+                  Filled with a sample candidate so you can check the layout. Real letters use each candidate's details.
+                  Anything still showing {'{{…}}'} has no sample value and will be filled when you send.
+                </p>
+              ) : null}
+            </DialogHeader>
+            <div className="overflow-auto max-h-[70vh] flex flex-col items-center gap-6 p-4 bg-muted/30 rounded-lg">
+              {splitPages(previewHtml).map((pageHtml, idx, arr) => (
+                <div key={idx} className="relative">
+                  {arr.length > 1 && (
+                    <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-background border rounded px-2 py-0.5 text-[10px] text-muted-foreground z-10">Page {idx + 1} of {arr.length}</div>
+                  )}
+                  <iframe srcDoc={pageHtml} className="bg-white shadow-lg" style={{ width: '210mm', height: '297mm', border: 'none', overflow: 'hidden' }} title={`Preview Page ${idx + 1}`} sandbox="allow-same-origin" />
+                </div>
+              ))}
+            </div>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setShowPreview(false)}>Close</Button>
+              <Button onClick={() => {
+                const w = window.open('', '_blank');
+                if (w) { w.document.write(buildPrintableHtml(previewHtml)); w.document.close(); setTimeout(() => w.print(), 500); }
+              }} className="gap-1.5"><Download className="h-3.5 w-3.5" />Print / Save as PDF</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+  );
+
   if (showEditor) {
     const layoutTools = (
       <div className="flex flex-col gap-1.5 w-full">
@@ -1889,7 +2055,18 @@ export default function OfferLetters() {
                   variant="outline"
                   size="sm"
                   className="h-7 w-7 px-0 text-destructive"
-                  onClick={(e) => { e.stopPropagation(); removePage(idx); }}
+                  aria-label={`Delete page ${idx + 1}`}
+                  title={`Delete page ${idx + 1}`}
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    const ok = await confirmAction({
+                      title: `Delete page ${idx + 1}?`,
+                      description: 'Its text, text boxes and background are removed from this template.',
+                      confirmLabel: 'Delete page',
+                      destructive: true,
+                    });
+                    if (ok) removePage(idx);
+                  }}
                 >
                   <X className="h-3 w-3" />
                 </Button>
@@ -1901,21 +2078,38 @@ export default function OfferLetters() {
     );
 
     return (
+      <>
+      {previewDialog}
       <div className="fixed inset-0 z-50 bg-background flex flex-col overflow-hidden">
         {/* Top bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b bg-background shrink-0">
           <div className="flex items-center gap-3">
-            <Button variant="ghost" size="sm" className="gap-1" onClick={() => setShowEditor(false)}>
+            <Button variant="ghost" size="sm" className="gap-1" onClick={() => void closeEditor()}>
               <ChevronLeft className="h-4 w-4" /> Back
             </Button>
             <div>
-              <h1 className="text-sm font-bold">{editingTemplate ? 'Edit Template' : 'Create Template'}</h1>
-              <p className="text-[10px] text-muted-foreground">{pages.length} page(s)</p>
+              <h1 className="text-sm font-bold">{editingTemplate ? 'Edit template' : 'New template'}</h1>
+              <p className="text-[10px] text-muted-foreground" aria-live="polite">
+                {pages.length} page{pages.length === 1 ? '' : 's'} ·{' '}
+                {saving ? (
+                  'Saving…'
+                ) : editorDirty ? (
+                  <span className="text-amber-600 dark:text-amber-400">Unsaved changes</span>
+                ) : editingTemplate ? (
+                  'All changes saved'
+                ) : (
+                  'Not saved yet'
+                )}
+                <span className="hidden sm:inline"> · Ctrl+S to save</span>
+              </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Input className="h-8 text-xs w-48" value={templateForm.template_name} onChange={e => setTemplateForm(f => ({ ...f, template_name: e.target.value }))} placeholder="Template Name *" />
-            <Input className="h-8 text-xs w-40" value={templateForm.role_title} onChange={e => setTemplateForm(f => ({ ...f, role_title: e.target.value }))} placeholder="Role Title *" />
+            <Input className="h-8 text-xs w-48" value={templateForm.template_name} onChange={e => setTemplateForm(f => ({ ...f, template_name: e.target.value }))} placeholder="Template name *" aria-label="Template name" />
+            <Input className="h-8 text-xs w-40" value={templateForm.role_title} onChange={e => setTemplateForm(f => ({ ...f, role_title: e.target.value }))} placeholder="Role title *" aria-label="Role title" />
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={previewInEditor} title="See the letter filled with sample candidate details">
+              <Eye className="h-3.5 w-3.5" /> Preview
+            </Button>
             {editingTemplate ? (
               <Button
                 variant="outline"
@@ -1923,6 +2117,7 @@ export default function OfferLetters() {
                 className="gap-1.5"
                 onClick={() => {
                   setEditingTemplate(null);
+                  setEditorIsUnsavedCopy(true);
                   setTemplateForm((f) => ({
                     ...f,
                     template_name: `${f.template_name || 'Template'} (Copy)`,
@@ -1936,9 +2131,12 @@ export default function OfferLetters() {
                 <Copy className="h-3.5 w-3.5" /> Duplicate
               </Button>
             ) : null}
-            <Button size="sm" onClick={saveTemplate} disabled={saving} className="gap-1.5">
+            <Button variant="outline" size="sm" onClick={() => void saveTemplate({ stayOpen: true })} disabled={saving} className="gap-1.5" title="Save and keep editing (Ctrl+S)">
               {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              {editingTemplate ? 'Update' : 'Create'}
+              Save
+            </Button>
+            <Button size="sm" onClick={() => void saveTemplate()} disabled={saving} className="gap-1.5">
+              {editingTemplate ? 'Save & close' : 'Create template'}
             </Button>
           </div>
         </div>
@@ -2033,6 +2231,7 @@ export default function OfferLetters() {
           ) : null}
         </div>
       </div>
+      </>
     );
   }
 
@@ -2497,29 +2696,7 @@ export default function OfferLetters() {
         </TabsContent>
       </Tabs>
 
-      {/* Preview Dialog */}
-      <Dialog open={showPreview} onOpenChange={setShowPreview}>
-        <DialogContent aria-describedby={undefined} className="max-w-4xl max-h-[min(90dvh,calc(100dvh-2rem))]">
-          <DialogHeader><DialogTitle>Template Preview (A4)</DialogTitle></DialogHeader>
-          <div className="overflow-auto max-h-[70vh] flex flex-col items-center gap-6 p-4 bg-muted/30 rounded-lg">
-            {splitPages(previewHtml).map((pageHtml, idx, arr) => (
-              <div key={idx} className="relative">
-                {arr.length > 1 && (
-                  <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-background border rounded px-2 py-0.5 text-[10px] text-muted-foreground z-10">Page {idx + 1} of {arr.length}</div>
-                )}
-                <iframe srcDoc={pageHtml} className="bg-white shadow-lg" style={{ width: '210mm', height: '297mm', border: 'none', overflow: 'hidden' }} title={`Preview Page ${idx + 1}`} sandbox="allow-same-origin" />
-              </div>
-            ))}
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowPreview(false)}>Close</Button>
-            <Button onClick={() => {
-              const w = window.open('', '_blank');
-              if (w) { w.document.write(buildPrintableHtml(previewHtml)); w.document.close(); setTimeout(() => w.print(), 500); }
-            }} className="gap-1.5"><Download className="h-3.5 w-3.5" />Print / Save as PDF</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {previewDialog}
 
       {/* Send Offer Letter Dialog - Multi-step */}
       <Dialog open={showSend} onOpenChange={setShowSend}>
