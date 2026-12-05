@@ -270,7 +270,18 @@ function leadFormAutoDocsRenderHtmlPdf(string $html, string $destAbsPath, string
             $options->set('isRemoteEnabled', false);
             $options->set('isHtml5ParserEnabled', true);
             $dompdf = new \Dompdf\Dompdf($options);
-            $wrapped = $html;
+            // No background image: drop the empty letterhead <img> (Dompdf draws a broken-image icon).
+            $wrapped = preg_replace_callback('/<img\b[^>]*>/i', static function (array $m): string {
+                $tag = $m[0];
+                if (!preg_match('/\bclass\s*=\s*["\'][^"\']*\bletterhead-bg\b/i', $tag)) {
+                    return $tag;
+                }
+                $src = preg_match('/\bsrc\s*=\s*(["\'])(.*?)\1/is', $tag, $sm) ? trim($sm[2]) : '';
+                return ($src === '' || preg_match('/^\{\{[^}]*\}\}$/', $src)) ? '' : $tag;
+            }, $html);
+            if (!is_string($wrapped)) {
+                $wrapped = $html;
+            }
             if (stripos($wrapped, '<html') === false) {
                 $wrapped = '<!DOCTYPE html><html><head><meta charset="UTF-8">'
                     . '<style>body{font-family: DejaVu Sans, sans-serif; font-size: 12px;}</style>'

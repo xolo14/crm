@@ -47,6 +47,7 @@ import {
   applyMappedValuesToSendState,
   applyOfferPlaceholders,
   applyOfferPlaceholdersHtml,
+  stripEmptyOfferLetterheadImages,
   canonicalOfferPlaceholderKey,
   findMissingOfferPlaceholders,
   getOfferPlaceholderValue,
@@ -360,6 +361,13 @@ const DEFAULT_TEMPLATE = `<!DOCTYPE html>
 </body>
 </html>`;
 
+// Added pages start empty (same styles and page size as the letter) instead of a second copy
+// of the whole offer letter, which had to be deleted by hand.
+const BLANK_PAGE_TEMPLATE = DEFAULT_TEMPLATE.replace(
+  /(<div class="content-area">)[\s\S]*(<\/div>\s*<\/body>)/,
+  '$1\n    <p class="body-text"><br></p>\n  $2',
+);
+
 // Professional email body HTML template
 const generateEmailBody = (form: typeof INITIAL_SEND_FORM) => `<!DOCTYPE html>
 <html lang="en">
@@ -463,6 +471,8 @@ type OfferEmailDraft = {
   subject: string;
   body: string;
   attachmentName: string;
+  /** Body is the template's simple <p>/<br> mail shown as plain text; turn it back into the same HTML on send. */
+  bodyIsTemplateText?: boolean;
 };
 
 function escapeHtmlText(value: string): string {
@@ -747,7 +757,10 @@ export default function OfferLetters() {
 
   // Each time the editor opens, pick plain-text mode unless the saved body uses richer HTML.
   useEffect(() => {
-    if (showEditor) setMailBodyAsHtml(!isSimpleMailHtml(templateForm.mail_body));
+    if (showEditor) {
+      setMailBodyAsHtml(!isSimpleMailHtml(templateForm.mail_body));
+      setActiveTab('templates');
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showEditor]);
 
@@ -911,20 +924,26 @@ export default function OfferLetters() {
   };
 
   const addPage = () => {
-    const { normalized, bodies, boxes } = normalizeOfferPages([DEFAULT_TEMPLATE]);
-    const newPage = normalized[0];
+    // Like other letter editors: a new page continues on the same letterhead and margins.
+    const bg = pageLetterheads[currentPage] || '';
+    const padding = pagePaddings[currentPage] || { top: 55, right: 28, bottom: 25, left: 28 };
+    const { normalized, bodies, boxes } = normalizeOfferPages([BLANK_PAGE_TEMPLATE]);
+    let newPage = normalized[0];
+    if (bg) {
+      newPage = newPage.replace(/class="letterhead-bg"\s+src="[^"]*"/, `class="letterhead-bg" src="${bg}"`);
+    }
     setPages(prev => {
       const next = [...prev, newPage];
       syncTemplatFromPages(next);
       return next;
     });
-    setPageLetterheads(prev => [...prev, '']);
-    setPagePaddings(prev => [...prev, { top: 55, right: 28, bottom: 25, left: 28 }]);
+    setPageLetterheads(prev => [...prev, bg]);
+    setPagePaddings(prev => [...prev, { ...padding }]);
     setPageTextBoxes(prev => [...prev, boxes[0] || []]);
     setPageBodyBoxes(prev => [...prev, bodies[0] || { ...DEFAULT_OFFER_BODY_BOX }]);
     setCurrentPage(pages.length);
-    setLetterheadImage('');
-    setContentPadding({ top: 55, right: 28, bottom: 25, left: 28 });
+    setLetterheadImage(bg);
+    setContentPadding({ ...padding });
   };
 
   const removePage = (idx: number) => {
@@ -1237,7 +1256,7 @@ export default function OfferLetters() {
 
   const buildPrintableHtml = (html: string): string => {
     const { normalized } = normalizeOfferPages(splitPages(html));
-    return buildMultiPagePrintableHtml(joinPages(normalized));
+    return buildMultiPagePrintableHtml(stripEmptyOfferLetterheadImages(joinPages(normalized)));
   };
 
   const loadOfferLeads = useCallback(async (search?: string) => {
@@ -1456,6 +1475,9 @@ export default function OfferLetters() {
       values,
     ).trim();
     const fallback = buildDefaultOfferEmailDraft(sendForm);
+    const hasTemplateBody = Boolean(renderedBody && renderedBody.trim());
+    // Show simple template bodies as normal text instead of raw <p> tags.
+    const showAsText = hasTemplateBody && isSimpleMailHtml(renderedBody);
     setEmailDraft({
       to:
         toFromTemplate && !toFromTemplate.includes('{{')
@@ -1465,8 +1487,9 @@ export default function OfferLetters() {
       bcc: '',
       subject: renderedSubject || fallback.subject,
       // Never replace with the old branded default when the template has a mail body.
-      body: (renderedBody && renderedBody.trim()) ? renderedBody : fallback.body,
+      body: hasTemplateBody ? (showAsText ? mailHtmlToText(renderedBody) : renderedBody) : fallback.body,
       attachmentName: (attachmentPattern || fallback.attachmentName).replace(/\s+/g, '_'),
+      bodyIsTemplateText: showAsText,
     });
     setSendTab('email');
   };
@@ -1487,7 +1510,11 @@ export default function OfferLetters() {
       };
       const draftBody = emailDraft.body.trim();
       const looksHtml = /<\/?[a-z][\s\S]*>/i.test(draftBody);
-      const emailHtml = looksHtml ? draftBody : wrapOfferEmailPlainBody(draftBody, formForEmail);
+      const emailHtml = looksHtml
+        ? draftBody
+        : emailDraft.bodyIsTemplateText
+          ? mailTextToHtml(draftBody)
+          : wrapOfferEmailPlainBody(draftBody, formForEmail);
 
       let pdfBase64 = '';
       try {
@@ -1653,10 +1680,10 @@ export default function OfferLetters() {
       /* use list row */
     }
     setBulkTemplate(full);
-    const first = EMPTY_CANDIDATE();
+    const first = { ...EMPTY_CANDIDATE(), role_title: full.role_title || t.role_title || '' };
     setBulkCandidates([first]);
     setBulkSelectedRowIds([first.id]);
-    setBulkCompany({ company_name: 'Syncpedia Technologies', company_address: '', sender_name: user?.full_name || '', sender_title: '', sender_email: '', company_website: '', company_phone: '' });
+    setBulkCompany({ company_name: 'Syncpedia Technologies', company_address: '', sender_name: user?.full_name || '', sender_title: '', sender_email: 'hr@syncpedia.in', company_website: '', company_phone: '' });
     setBulkExtraByRowId({});
     setBulkFillField('');
     setBulkFillValue('');
@@ -1665,10 +1692,11 @@ export default function OfferLetters() {
     setShowBulk(true);
   };
 
-  const addBulkCandidate = () => setBulkCandidates(prev => {
-    const next = [...prev, EMPTY_CANDIDATE()];
-    return next;
-  });
+  const addBulkCandidate = () => {
+    const row = { ...EMPTY_CANDIDATE(), role_title: bulkTemplate?.role_title || '' };
+    setBulkCandidates(prev => [...prev, row]);
+    setBulkSelectedRowIds(prev => [...prev, row.id]);
+  };
   const removeBulkCandidate = (id: string) => {
     setBulkCandidates(prev => prev.filter(c => c.id !== id));
     setBulkSelectedRowIds(prev => prev.filter(x => x !== id));
@@ -1963,13 +1991,13 @@ export default function OfferLetters() {
                 </p>
               ) : null}
             </DialogHeader>
-            <div className="overflow-auto max-h-[70vh] flex flex-col items-center gap-6 p-4 bg-muted/30 rounded-lg">
+            <div className="overflow-auto max-h-[70vh] flex flex-col items-center gap-6 px-1 py-4 bg-muted/30 rounded-lg">
               {splitPages(previewHtml).map((pageHtml, idx, arr) => (
                 <div key={idx} className="relative">
                   {arr.length > 1 && (
                     <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-background border rounded px-2 py-0.5 text-[10px] text-muted-foreground z-10">Page {idx + 1} of {arr.length}</div>
                   )}
-                  <iframe srcDoc={pageHtml} className="bg-white shadow-lg" style={{ width: '210mm', height: '297mm', border: 'none', overflow: 'hidden' }} title={`Preview Page ${idx + 1}`} sandbox="allow-same-origin" />
+                  <iframe srcDoc={stripEmptyOfferLetterheadImages(pageHtml)} tabIndex={-1} className="bg-white shadow-lg" style={{ width: '210mm', height: '297mm', border: 'none', overflow: 'hidden' }} title={`Preview Page ${idx + 1}`} sandbox="allow-same-origin" />
                 </div>
               ))}
             </div>
@@ -2805,7 +2833,7 @@ export default function OfferLetters() {
 
             <TabsContent value="letter">
               <div className="space-y-4">
-                <div className="overflow-auto max-h-[55vh] flex flex-col items-center gap-6 p-4 bg-gray-100 rounded-lg">
+                <div className="overflow-auto max-h-[55vh] flex flex-col items-center gap-6 px-1 py-4 bg-gray-100 rounded-lg">
                   {sendTemplate &&
                     (() => {
                       const filled = replacePlaceholders(sendTemplate.html_content);
@@ -2819,6 +2847,7 @@ export default function OfferLetters() {
                         )}
                         <iframe
                           srcDoc={pageHtml}
+                          tabIndex={-1}
                           className="bg-white shadow-lg"
                           style={{ width: '210mm', height: '297mm', border: 'none', overflow: 'hidden' }}
                           title={`Offer Letter Preview Page ${idx + 1}`}

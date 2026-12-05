@@ -206,6 +206,23 @@ function offerLetterNormalizeMultiPageHtml(string $html): string {
         . '</body></html>';
 }
 
+/** Drop <img class="letterhead-bg"> with no image (empty src or an unfilled {{placeholder}}): Dompdf draws a broken-image icon for it. */
+function offerLetterStripEmptyLetterheadImages(string $html): string
+{
+    $out = preg_replace_callback('/<img\b[^>]*>/i', static function (array $m): string {
+        $tag = $m[0];
+        if (!preg_match('/\bclass\s*=\s*["\'][^"\']*\bletterhead-bg\b/i', $tag)) {
+            return $tag;
+        }
+        $src = '';
+        if (preg_match('/\bsrc\s*=\s*(["\'])(.*?)\1/is', $tag, $sm)) {
+            $src = trim($sm[2]);
+        }
+        return ($src === '' || preg_match('/^\{\{[^}]*\}\}$/', $src)) ? '' : $tag;
+    }, $html);
+    return is_string($out) ? $out : $html;
+}
+
 /**
  * @return array{ok:bool,error?:string}
  */
@@ -241,7 +258,7 @@ function offerLetterRenderHtmlToPdf(string $html, string $destAbsPath): array {
             $options->setChroot($base);
         }
         $dompdf = new \Dompdf\Dompdf($options);
-        $wrapped = offerLetterNormalizeMultiPageHtml($html);
+        $wrapped = offerLetterNormalizeMultiPageHtml(offerLetterStripEmptyLetterheadImages($html));
         if (stripos($wrapped, '<html') === false) {
             $wrapped = '<!DOCTYPE html><html><head><meta charset="UTF-8"><style>body{font-family: DejaVu Sans, sans-serif; font-size: 12px;}</style></head><body>'
                 . $wrapped . '</body></html>';

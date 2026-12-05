@@ -121,8 +121,23 @@ describe("applyOfferPlaceholdersHtml", () => {
     const unsafe = applyOfferPlaceholdersHtml('<img class="letterhead-bg" src="{{letterhead_url}}" alt="" />', {
       letterhead_url: "javascript:alert(1)",
     });
-    expect(unsafe).toContain('src=""');
+    // The unsafe URL is dropped; a letterhead image left with no source is removed altogether.
+    expect(unsafe).not.toContain("<img");
     expect(unsafe).not.toContain("javascript:");
+
+    const unsafeOther = applyOfferPlaceholdersHtml('<img class="logo" src="{{letterhead_url}}" alt="" />', {
+      letterhead_url: "javascript:alert(1)",
+    });
+    expect(unsafeOther).toContain('src=""');
+    expect(unsafeOther).not.toContain("javascript:");
+  });
+
+  it("removes a letterhead image that has no background (avoids a broken-image icon)", () => {
+    const tpl = '<img class="letterhead-bg" src="{{letterhead_url}}" alt="" /><p>Hi</p>';
+    expect(applyOfferPlaceholdersHtml(tpl, {})).toBe("<p>Hi</p>");
+    expect(applyOfferPlaceholdersHtml(tpl, { letterhead_url: "" })).toBe("<p>Hi</p>");
+    expect(applyOfferPlaceholdersHtml('<img class="letterhead-bg" src="data:image/png;base64,AAAA" alt="" />', {}))
+      .toContain('src="data:image/png;base64,AAAA"');
   });
 
   it("rejects an unsafe scheme placed in an href attribute", () => {

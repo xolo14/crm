@@ -184,7 +184,20 @@ export function applyOfferPlaceholdersHtml(text: string, values: Record<string, 
     return v !== undefined ? escapeOfferHtmlText(v) : full;
   });
 
-  return out;
+  return stripEmptyOfferLetterheadImages(out);
+}
+
+/**
+ * A page with no background image still has <img class="letterhead-bg" src="{{letterhead_url}}">
+ * (or src=""). Browsers and Dompdf draw that as a broken-image icon in the top corner, so drop it.
+ */
+export function stripEmptyOfferLetterheadImages(html: string): string {
+  return String(html || '').replace(/<img\b[^>]*>/gi, (tag: string) => {
+    if (!/\bclass\s*=\s*["'][^"']*\bletterhead-bg\b/i.test(tag)) return tag;
+    const src = /\bsrc\s*=\s*(["'])([\s\S]*?)\1/i.exec(tag);
+    const v = src ? src[2].trim() : '';
+    return v === '' || /^\{\{[^}]*\}\}$/.test(v) ? '' : tag;
+  });
 }
 
 /** Bulk candidate row field keys (not extras). */
