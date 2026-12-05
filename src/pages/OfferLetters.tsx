@@ -843,14 +843,20 @@ export default function OfferLetters() {
       syncTemplatFromPages(next);
       return next;
     });
-    setPageLetterheads(prev => prev.filter((_, i) => i !== idx));
-    setPagePaddings(prev => prev.filter((_, i) => i !== idx));
+    const nextLetterheads = pageLetterheads.filter((_, i) => i !== idx);
+    const nextPaddings = pagePaddings.filter((_, i) => i !== idx);
+    setPageLetterheads(nextLetterheads);
+    setPagePaddings(nextPaddings);
     setPageTextBoxes(prev => prev.filter((_, i) => i !== idx));
     setPageBodyBoxes(prev => prev.filter((_, i) => i !== idx));
-    const newIdx = Math.min(currentPage, pages.length - 2);
+    // Stay on the page you were editing (its index shifts down when an earlier page goes),
+    // and show that page's background/margins — not the removed page's.
+    const newIdx = idx < currentPage
+      ? currentPage - 1
+      : Math.min(currentPage, pages.length - 2);
     setCurrentPage(newIdx);
-    setLetterheadImage(pageLetterheads[newIdx] || '');
-    setContentPadding(pagePaddings[newIdx] || { top: 55, right: 28, bottom: 25, left: 28 });
+    setLetterheadImage(nextLetterheads[newIdx] || '');
+    setContentPadding(nextPaddings[newIdx] || { top: 55, right: 28, bottom: 25, left: 28 });
   };
 
   const switchPage = (idx: number) => {
@@ -864,6 +870,18 @@ export default function OfferLetters() {
     if (!file) return;
     if (!file.type.startsWith('image/')) {
       toast({ variant: 'destructive', title: 'Please upload an image file (PNG, JPG, etc.)' });
+      if (letterheadInputRef.current) letterheadInputRef.current.value = '';
+      return;
+    }
+    // The image is stored inside the template (and every PDF made from it), so keep it reasonable.
+    const MAX_BG_BYTES = 4 * 1024 * 1024;
+    if (file.size > MAX_BG_BYTES) {
+      toast({
+        variant: 'destructive',
+        title: 'Image is too large',
+        description: `${file.name} is ${(file.size / 1024 / 1024).toFixed(1)} MB. Use an image under 4 MB (an A4 PNG or JPG around 1–2 MB works well).`,
+      });
+      if (letterheadInputRef.current) letterheadInputRef.current.value = '';
       return;
     }
     const reader = new FileReader();
@@ -901,13 +919,62 @@ export default function OfferLetters() {
     toast({ title: 'Letterhead removed' });
   };
 
+  /** Imported .html files: drop scripts, inline event handlers and javascript: links. */
+  const sanitizeImportedTemplateHtml = (html: string): string =>
+    html
+      .replace(/<script\b[\s\S]*?<\/script\s*>/gi, '')
+      .replace(/<script\b[^>]*>/gi, '')
+      .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/\b(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"');
+
+  const pageLetterheadOf = (p: string): string => {
+    const match = p.match(/class="letterhead-bg"\s+src="([^"]+)"/);
+    return match && match[1] !== '{{letterhead_url}}' ? match[1] : '';
+  };
+
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = (ev) => {
-      const content = ev.target?.result as string;
-      updateCurrentPage(content);
+    reader.onload = async (ev) => {
+      const content = sanitizeImportedTemplateHtml(String(ev.target?.result || ''));
+      if (!content.trim()) {
+        toast({ variant: 'destructive', title: 'Nothing to import', description: `${file.name} is empty.` });
+        return;
+      }
+      const { normalized, bodies, boxes } = normalizeOfferPages(splitPages(content));
+      if (normalized.length > 1) {
+        // An exported template holds every page; load them as pages instead of one squashed page.
+        const ok = await confirmAction({
+          title: `Replace all ${pages.length} page(s) with the ${normalized.length} imported pages?`,
+          description: `${file.name} contains ${normalized.length} pages. Your unsaved changes to the current pages are replaced.`,
+          confirmLabel: 'Import pages',
+        });
+        if (!ok) return;
+        const letterheads = normalized.map(pageLetterheadOf);
+        const paddings = normalized.map((p) => extractPadding(p));
+        setPages(normalized);
+        syncTemplatFromPages(normalized);
+        setPageLetterheads(letterheads);
+        setPagePaddings(paddings);
+        setPageTextBoxes(boxes);
+        setPageBodyBoxes(bodies);
+        setCurrentPage(0);
+        setLetterheadImage(letterheads[0] || '');
+        setContentPadding(paddings[0]);
+        toast({ title: `Imported ${normalized.length} pages`, description: file.name });
+        return;
+      }
+      const page = normalized[0];
+      updateCurrentPage(page);
+      setPageTextBoxes((prev) => { const n = [...prev]; n[currentPage] = boxes[0] || []; return n; });
+      setPageBodyBoxes((prev) => { const n = [...prev]; n[currentPage] = bodies[0] || { ...DEFAULT_OFFER_BODY_BOX }; return n; });
+      const lh = pageLetterheadOf(page);
+      const pad = extractPadding(page);
+      setPageLetterheads((prev) => { const n = [...prev]; n[currentPage] = lh; return n; });
+      setPagePaddings((prev) => { const n = [...prev]; n[currentPage] = pad; return n; });
+      setLetterheadImage(lh);
+      setContentPadding(pad);
       toast({ title: 'Template imported to page ' + (currentPage + 1), description: file.name });
     };
     reader.readAsText(file);
@@ -972,6 +1039,11 @@ export default function OfferLetters() {
   const deleteTemplate = async (id: string) => {
     if (!canDeleteLetters) {
       toast({ variant: 'destructive', title: 'Permission denied', description: 'Only admins can delete offer letter templates.' });
+      return;
+    }
+    // One click in the menu used to delete the template outright.
+    const name = templates.find((t) => t.id === id)?.template_name || 'this template';
+    if (!(await confirmAction({ title: `Delete ${name}?`, description: 'The template is removed for everyone. Offer letters already sent with it are kept.', confirmLabel: 'Delete', destructive: true }))) {
       return;
     }
     try {
@@ -1322,9 +1394,11 @@ export default function OfferLetters() {
         return;
       }
 
+      // Name the mailbox the server actually used (it can fail over to another one).
+      const sentFrom = String((sendResult as { from?: string } | undefined)?.from || '').trim();
       toast({
         title: 'Offer letter sent',
-        description: `PDF emailed to ${emailDraft.to.trim()} from hr@syncpedia.in`,
+        description: `PDF emailed to ${emailDraft.to.trim()}${sentFrom ? ` from ${sentFrom}` : ''}`,
       });
       setShowSend(false);
       void fetchData({ silent: true });
@@ -1710,14 +1784,19 @@ export default function OfferLetters() {
       }
       const total = valid.length;
       const okCount = succeeded.length + sentUnrecorded.length;
+      // Rows missing a template field are not sent; say so instead of reporting a clean run.
+      const skippedIncomplete = bulkCandidates.length - valid.length;
+      const skippedNote = skippedIncomplete > 0
+        ? ` ${skippedIncomplete} incomplete row(s) were not sent — fill their fields and generate again.`
+        : '';
       if (okCount > 0) {
         void notifyOrgAdminsBulkAction('offer_letters', okCount, bulkTemplate.template_name || undefined);
       }
       if (failed.length === 0 && sentUnrecorded.length === 0) {
-        toast({ title: `${succeeded.length} offer letter(s) generated!`, description: 'Records saved. You can preview/print from Sent Letters tab.' });
+        toast({ title: `${succeeded.length} offer letter(s) generated!`, description: `Records saved. You can preview/print from Sent Letters tab.${skippedNote}` });
         setShowBulk(false);
       } else {
-        const parts: string[] = [`Sent ${succeeded.length + sentUnrecorded.length} of ${total}`];
+        const parts: string[] = [`Sent ${succeeded.length + sentUnrecorded.length} of ${total}${skippedIncomplete > 0 ? ` (${skippedIncomplete} incomplete row(s) not sent)` : ''}`];
         if (sentUnrecorded.length > 0) {
           parts.push(`emailed but record not saved (do NOT resend): ${sentUnrecorded.join(', ')}`);
         }
