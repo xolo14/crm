@@ -4,6 +4,8 @@ import {
   applyOfferPlaceholdersHtml,
   escapeOfferHtmlAttr,
   escapeOfferHtmlText,
+  getOfferTemplatePlaceholderKeys,
+  normalizeOfferPlaceholderTokens,
   sanitizeOfferUrlValue,
 } from "../offerLetterPlaceholders";
 
@@ -153,5 +155,34 @@ describe("applyOfferPlaceholdersHtml", () => {
       company_website: "https://example.com",
     });
     expect(out).toBe('<a href="https://example.com">site</a>');
+  });
+});
+
+describe("custom placeholders", () => {
+  const mail = {
+    mail_subject: "Offer for {{candidate_name}} – slot {{interview_slot}}",
+    mail_body: "<p>Report at {{Reporting Office}}</p>",
+    recipient_email_placeholder: "recipient_email",
+    pdf_filename_pattern: "{{candidate_name}}_OfferLetter.pdf",
+  };
+
+  it("tidies hand-typed names with spaces or hyphens", () => {
+    expect(normalizeOfferPlaceholderTokens("{{Joining Date}} {{ shift-time }} {{Joining&nbsp;Date}}")).toBe(
+      "{{joining_date}} {{shift_time}} {{joining_date}}",
+    );
+    expect(normalizeOfferPlaceholderTokens("{{Candidate_Name}} {{ salary }}")).toBe("{{Candidate_Name}} {{ salary }}");
+    expect(normalizeOfferPlaceholderTokens("{{ - }} {{a}b}}")).toBe("{{ - }} {{a}b}}");
+  });
+
+  it("asks for custom placeholders in the letter, email subject and email body ({{Joining Date}} is the Start date field)", () => {
+    const keys = getOfferTemplatePlaceholderKeys("<p>{{candidate_name}} bond {{bond_period}}, joins {{Joining Date}}</p>", mail);
+    expect(keys).toEqual(
+      expect.arrayContaining(["candidate_name", "bond_period", "start_date", "interview_slot", "reporting_office"]),
+    );
+  });
+
+  it("fills hand-typed names in the letter and the subject", () => {
+    expect(applyOfferPlaceholdersHtml("<p>Joins {{Joining Date}}</p>", { joining_date: "1 Jan" })).toBe("<p>Joins 1 Jan</p>");
+    expect(applyOfferPlaceholders("Slot {{Interview Slot}}", { interview_slot: "10am" })).toBe("Slot 10am");
   });
 });

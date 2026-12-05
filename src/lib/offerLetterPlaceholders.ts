@@ -87,9 +87,29 @@ export function lookupOfferPlaceholderValue(raw: string, values: Record<string, 
   return undefined;
 }
 
+/**
+ * Hand-typed names like {{Joining Date}} or {{shift-time}} become {{joining_date}} / {{shift_time}},
+ * so they are asked for and filled like any other placeholder. Names already made of
+ * letters, digits and _ are left exactly as written.
+ */
+export function normalizeOfferPlaceholderTokens(text: string): string {
+  return String(text || '').replace(
+    /\{\{\s*((?:[A-Za-z0-9_.\- \u00a0]|&nbsp;)+?)\s*\}\}/gi,
+    (full: string, inner: string) => {
+      if (/^[A-Za-z0-9_]+$/.test(inner)) return full;
+      const key = inner
+        .replace(/&nbsp;/gi, ' ')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      return key && /[a-z]/.test(key) ? `{{${key}}}` : full;
+    },
+  );
+}
+
 /** Replace {{tokens}} using canonical keys so Start/start share one value. */
 export function applyOfferPlaceholders(text: string, values: Record<string, string>): string {
-  return String(text || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (full, key: string) => {
+  return normalizeOfferPlaceholderTokens(text).replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (full, key: string) => {
     const v = lookupOfferPlaceholderValue(key, values);
     return v !== undefined ? v : full;
   });
@@ -145,7 +165,7 @@ const OFFER_URL_ATTR_NAME_RE = /\b(?:src|href|action|formaction|poster|backgroun
  * attributes, scripts an HR admin authored) is left untouched.
  */
 export function applyOfferPlaceholdersHtml(text: string, values: Record<string, string>): string {
-  let out = String(text || '');
+  let out = normalizeOfferPlaceholderTokens(text);
 
   // Pass 1: an attribute value that is *only* a placeholder, on a URL-bearing
   // attribute (src="{{letterhead_url}}") — validate the scheme, then attr-escape.
@@ -242,7 +262,12 @@ export function getOfferTemplatePlaceholderKeys(
   mail: OfferMailCfg,
 ): string[] {
   const found = new Set<string>();
-  for (const raw of extractPlaceholderKeys(htmlContent || '')) {
+  // The letter, plus the email subject/body and PDF file name: a placeholder used only
+  // in the email must still be asked for, or it goes out as raw {{text}}.
+  const sources = [htmlContent, mail.mail_subject, mail.mail_body, mail.pdf_filename_pattern].map((t) =>
+    normalizeOfferPlaceholderTokens(t || ''),
+  );
+  for (const raw of extractPlaceholderKeys(...sources)) {
     const canon = canonicalOfferPlaceholderKey(raw);
     if (!canon || OFFER_AUTO_PLACEHOLDER_KEYS.has(canon)) continue;
     found.add(canon);

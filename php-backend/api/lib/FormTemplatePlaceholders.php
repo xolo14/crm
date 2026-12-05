@@ -21,6 +21,23 @@ function formTplDecodeJson($raw)
     return [];
 }
 
+/** {{Joining Date}} / {{shift-time}} -> {{joining_date}} / {{shift_time}}; plain {{snake_case}} names are left as written. */
+function formTplNormalizeMustacheTokens(string $text): string
+{
+    if ($text === '' || strpos($text, '{{') === false) {
+        return $text;
+    }
+    $out = preg_replace_callback('/\{\{\s*((?:[A-Za-z0-9_.\- \x{00A0}]|&nbsp;)+?)\s*\}\}/iu', static function (array $m): string {
+        $inner = $m[1];
+        if (preg_match('/^[A-Za-z0-9_]+$/', $inner)) {
+            return $m[0];
+        }
+        $key = formTplNormalizeKey(str_ireplace('&nbsp;', ' ', $inner));
+        return ($key !== '' && preg_match('/[a-z]/', $key)) ? '{{' . $key . '}}' : $m[0];
+    }, $text);
+    return is_string($out) ? $out : $text;
+}
+
 function formTplNormalizeKey(string $raw): string
 {
     $n = strtolower(trim($raw));
@@ -164,6 +181,9 @@ function formTplCollectTokensFromText(string $text, array &$found, string $style
             formTplPushPlaceholder($found, $key, '<<' . trim((string) $raw) . '>>', trim((string) $raw), $auto);
         }
     }
+    if ($style === 'mustache') {
+        $text = formTplNormalizeMustacheTokens($text);
+    }
     if (preg_match_all('/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/', $text, $m2)) {
         foreach ($m2[1] as $raw) {
             $key = formTplNormalizeKey((string) $raw);
@@ -245,6 +265,10 @@ function formTplExtractOfferPlaceholders(array $row): array
     $found = [];
     $mail = formTplDecodeJson($row['mail_json'] ?? null);
     formTplCollectTokensFromText((string) ($row['html_content'] ?? ''), $found, 'mustache');
+    // Placeholders used only in the email subject/body or PDF name need a value too.
+    foreach (['mail_subject', 'mail_body', 'pdf_filename_pattern'] as $mk) {
+        formTplCollectTokensFromText((string) ($mail[$mk] ?? ''), $found, 'mustache');
+    }
     $emailKey = trim((string) ($mail['recipient_email_placeholder'] ?? 'recipient_email'));
     if ($emailKey !== '') {
         formTplPushPlaceholder($found, $emailKey, '{{recipient_email}}', 'Recipient email', false, '');

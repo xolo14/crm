@@ -15,7 +15,7 @@ require_once __DIR__ . '/FormTemplatePlaceholders.php';
  */
 function leadFormAutoDocsApplyPlaceholders(string $html, array $vars): string
 {
-    $out = $html;
+    $out = formTplNormalizeMustacheTokens($html);
     foreach ($vars as $key => $value) {
         $k = trim((string) $key);
         if ($k === '') {
